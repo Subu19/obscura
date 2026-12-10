@@ -26,6 +26,23 @@ close, plus screenshot in render builds. Other tools can still be called by
 name, so this flag reduces tool-schema context rather than restricting access.
 It works with both stdio and HTTP; the default tool list is unchanged.
 
+For fewer round trips and tokens, add `--agent` (it combines with `--slim`):
+
+- Action tools (navigate, click, fill, type, press_key, select_option, back,
+  forward, reload, fill_form) wait briefly for the page to react, then end
+  their reply with what changed: the URL or title if it moved, added or
+  changed controls with their refs, refs that disappeared, new console
+  errors, and failed requests. You usually don't need a follow-up snapshot.
+- Refs are stable: an element keeps its ref (`e1`, `e2`, ...) while it stays
+  in the document, so refs from an earlier reply keep working.
+- `browser_console_messages` and `browser_network_requests` return only
+  entries since the previous call. Pass `all: true` for the full history,
+  `limit`, and `errors_only` / `failed_only` to filter.
+- `browser_run` runs several tool calls in order, stops at the first error,
+  and returns one reply with a single change report.
+
+Without `--agent`, replies are unchanged.
+
 HTTP (for remote or shared use):
 
 ```bash
