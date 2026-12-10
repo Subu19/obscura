@@ -222,6 +222,7 @@ async fn handle_with_hit_source(
             }
 
             if event_type == "mouseMoved" {
+                let pointer_pressure = if buttons == 0 { 0.0 } else { 0.5 };
                 let movement = |target: &str, x: f64, y: f64, through: bool| {
                     format!(
                         "(function() {{\
@@ -236,7 +237,10 @@ async fn handle_with_hit_source(
                                 globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mouseover', Object.assign({{}}, init, {{relatedTarget:old}}))));\
                                 globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mouseenter', Object.assign({{}}, init, {{bubbles:false,relatedTarget:old}}))));\
                             }}\
-                            if (!{through}) globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mousemove', init)));\
+                            if (!{through}) {{\
+                                globalThis.__obscura_dispatchDomEvent(globalThis.__obscura_pointerTarget(1, target), globalThis.__obscura_markTrusted(new PointerEvent('pointermove', Object.assign({{}}, init, {{composed:true,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:{pointer_pressure}}}))));\
+                                globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mousemove', init)));\
+                            }}\
                         }})()"
                     )
                 };
@@ -294,7 +298,7 @@ async fn handle_with_hit_source(
                             }}\
                             var focusTarget = target.closest && target.closest('input,select,textarea,button,a[href],[tabindex],[contenteditable]');\
                             var pointer = globalThis.__obscura_markTrusted(new PointerEvent('pointerdown', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:0,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:{pointer_pressure},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                            globalThis.__obscura_dispatchDomEvent(target, pointer);\
+                            globalThis.__obscura_dispatchDomEvent(globalThis.__obscura_pointerTarget(1, target), pointer);\
                             var evt = globalThis.__obscura_markTrusted(new MouseEvent('mousedown', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
                             globalThis.__obscura_dispatchDomEvent(target, evt);\
                             if (!evt.defaultPrevented) {{\
@@ -323,7 +327,8 @@ async fn handle_with_hit_source(
                             var down = globalThis.__obscura_mouse_down;\
                             globalThis.__obscura_mouse_down = null;\
                             var pointer = globalThis.__obscura_markTrusted(new PointerEvent('pointerup', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:0,detail:0,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:0,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                            globalThis.__obscura_dispatchDomEvent(target, pointer);\
+                            globalThis.__obscura_dispatchDomEvent(globalThis.__obscura_pointerTarget(1, target), pointer);\
+                            globalThis.__obscura_releasePointer(1);\
                             var evt = globalThis.__obscura_markTrusted(new MouseEvent('mouseup', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
                             globalThis.__obscura_dispatchDomEvent(target, evt);\
                             if (!{matched_press} || !down || down.button !== {button_code} || {button_code} !== 0) return;\

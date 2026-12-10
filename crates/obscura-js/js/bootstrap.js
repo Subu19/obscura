@@ -4977,6 +4977,21 @@ class Element extends Node {
       }
     }
   }
+  // Pointer capture (Pointer Events 3): changes are pending until the next
+  // pointer event, when got/lostpointercapture fire (__obscura_pointerTarget).
+  // shortcut: any pointerId is accepted (only the mouse, id 1, ever exists here);
+  // throw NotFoundError for unknown ids if touch/pen input is ever added.
+  setPointerCapture(pointerId) {
+    if (!this.isConnected) throw new DOMException("Element is not connected", "InvalidStateError");
+    _pendingPointerCaptures.set(+pointerId, this);
+  }
+  releasePointerCapture(pointerId) {
+    const id = +pointerId;
+    if (_pendingPointerCaptures.get(id) === this) _pendingPointerCaptures.delete(id);
+  }
+  hasPointerCapture(pointerId) {
+    return _pendingPointerCaptures.get(+pointerId) === this;
+  }
   focus() {
     const previous = globalThis.__obscura_focused || null;
     if (previous === this) return;
@@ -12215,6 +12230,34 @@ const _eventSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
 const _eventSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
 const _eventSetDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
 globalThis.__obscura_dispatchDomEvent = _dispatchDomEvent;
+const _pendingPointerCaptures = new Map();
+const _activePointerCaptures = new Map();
+function _firePointerCapture(target, type, pointerId) {
+  _dispatchDomEvent(target, globalThis.__obscura_markTrusted(new PointerEvent(type, {
+    bubbles: true, composed: true, pointerId, pointerType: 'mouse', isPrimary: true,
+  })));
+}
+// "Process pending pointer capture": fire lost/got for any change, so a capture
+// set during pointerdown takes effect for the following pointermove/pointerup.
+function _processPointerCapture(pointerId) {
+  let pending = _pendingPointerCaptures.get(pointerId);
+  if (pending && !pending.isConnected) { _pendingPointerCaptures.delete(pointerId); pending = undefined; }
+  const active = _activePointerCaptures.get(pointerId);
+  if (active === pending) return pending;
+  if (pending) _activePointerCaptures.set(pointerId, pending); else _activePointerCaptures.delete(pointerId);
+  if (active && active.isConnected) _firePointerCapture(active, 'lostpointercapture', pointerId);
+  if (pending) _firePointerCapture(pending, 'gotpointercapture', pointerId);
+  return _activePointerCaptures.get(pointerId);
+}
+// Input dispatch: the target for the next pointer event, honouring capture.
+globalThis.__obscura_pointerTarget = function(pointerId, hit) {
+  return _processPointerCapture(pointerId) || hit;
+};
+// Implicit release after pointerup: capture ends with the press.
+globalThis.__obscura_releasePointer = function(pointerId) {
+  _pendingPointerCaptures.delete(pointerId);
+  _processPointerCapture(pointerId);
+};
 let _hasStickyActivation = false;
 globalThis.__obscura_markTrusted = function(ev) {
   try {
