@@ -14090,8 +14090,10 @@ globalThis.atob = globalThis.atob || ((s) => {
   };
   // Same-document fragment navigation, reached from the Location setters and
   // `<a href="#x">` activation. Per the HTML spec it adds a history entry
-  // (or replaces the current one), keeps the document, and queues a
-  // hashchange task when the fragment changed. No popstate fires here.
+  // (or replaces the current one), keeps the document, fires popstate
+  // synchronously ("update document for history step application") and queues
+  // a hashchange task when the fragment changed. React Router's HashRouter
+  // listens only for popstate, as Chrome fires it here.
   Object.defineProperty(globalThis, "__obscuraNavigateToFragment", {
     value: (url, replace) => {
       const prevUrl = __currentUrl();
@@ -14106,6 +14108,7 @@ globalThis.atob = globalThis.atob || ((s) => {
         forwardCleared = true;
       }
       applyVirtual(replace ? 'replace' : 'push');
+      try { globalThis.dispatchEvent(new PopStateEvent('popstate', {state: null})); } catch {}
       setTimeout(() => {
         const ev = new HashChangeEvent('hashchange');
         ev.oldURL = prevUrl; ev.newURL = url;
