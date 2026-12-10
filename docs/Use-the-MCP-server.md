@@ -44,6 +44,8 @@ For fewer round trips and tokens, add `--agent`:
 - `browser_run` runs several tool calls in order, stops at the first error,
   and returns one reply with a single change report. A stopped batch is
   flagged as an error and still reports what changed.
+- A click on a `blob:` or `data:` download link saves the file under the
+  system temp directory (`obscura-downloads/`) and reports its path.
 - Control lines omit what the tag already says (`button "Save"`, not
   `button "Save" role=button type="button"`).
 

@@ -945,7 +945,11 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         let report = !state.in_batch && AGENT_ACTION_TOOLS.contains(&name) && (result.is_ok() || name == "browser_run");
         let footer = if report { agent_footer(state).await } else { String::new() };
         result.map(|content| echo(content) + &footer).map_err(|error| echo(error) + &footer)
-    } else { result };
+    } else {
+        // Nothing reports downloads here; do not let their bytes pile up.
+        take_downloads(state);
+        result
+    };
     match result {
         Ok(content) => RpcResponse::ok(id, json!({
             "content": [{ "type": "text", "text": content }]
@@ -1718,6 +1722,14 @@ async fn agent_footer(state: &mut BrowserState) -> String {
             state.last_view = Some(lines);
         }
     }
+    // A click on <a download> hands its bytes to the host: save and report them.
+    for download in take_downloads(state) {
+        let name = truncate(&download.suggested_filename, 120);
+        match download.write_into(&std::env::temp_dir().join("obscura-downloads")) {
+            Ok(path) => out.push_str(&format!("\nDownloaded: {name} ({} B) -> {}", download.bytes.len(), path.display())),
+            Err(error) => out.push_str(&format!("\nDownload failed: {name}: {error}")),
+        }
+    }
     drain_console(state);
     let errors: Vec<&String> = console_since(state, state.console_footer_seen).iter()
         .filter(|message| message.starts_with("[error]")).collect();
@@ -1741,6 +1753,11 @@ async fn agent_footer(state: &mut BrowserState) -> String {
 fn network_since<'a>(events: &'a [obscura_browser::NetworkEvent], cursor: Option<&str>) -> &'a [obscura_browser::NetworkEvent] {
     let start = cursor.and_then(|id| events.iter().rposition(|event| event.request_id == id)).map_or(0, |index| index + 1);
     &events[start..]
+}
+
+fn take_downloads(state: &mut BrowserState) -> Vec<obscura_browser::PendingDownload> {
+    let page = state.active_tab.as_ref().and_then(|id| state.tabs.get(id));
+    page.and_then(|page| page.js.as_ref()).map(|js| js.take_pending_downloads()).unwrap_or_default()
 }
 
 fn line_ref(line: &str) -> &str { line.split(' ').next().unwrap_or(line) }
@@ -3880,6 +3897,25 @@ mod tests {
         assert!(lean.contains("button \"Go\"\n") && lean.contains("a \"Link\"\n"), "{lean}");
         assert!(lean.contains("type=\"checkbox\"") && !lean.contains("role=checkbox"), "{lean}");
         assert!(lean.contains("div \"Tab\" role=tab"), "{lean}");
+        tool_close(&mut state).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_mode_saves_and_reports_downloads() {
+        let page = "data:text/html,<a id=save download='mcp-agent-test.txt' href='data:text/plain,hello'>Save</a>";
+        let mut state = BrowserState::new(None, None, false);
+        state.agent_mode = true;
+        call(&mut state, "browser_navigate", json!({"url": page})).await;
+        let (clicked, failed) = call(&mut state, "browser_click", json!({"selector": "#save"})).await;
+        assert!(!failed, "{clicked}");
+        let path = clicked.lines().find_map(|line| line.strip_prefix("Downloaded: mcp-agent-test.txt (5 B) -> "))
+            .unwrap_or_else(|| panic!("no download line: {clicked}"));
+        assert_eq!(std::fs::read(path).unwrap(), b"hello");
+        std::fs::remove_file(path).unwrap();
+        // Without agent mode the bytes are dropped, not kept.
+        state.agent_mode = false;
+        call(&mut state, "browser_click", json!({"selector": "#save"})).await;
+        assert!(take_downloads(&mut state).is_empty());
         tool_close(&mut state).unwrap();
     }
 
