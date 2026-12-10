@@ -1117,7 +1117,7 @@ async fn tool_click(args: &Value, state: &mut BrowserState) -> Result<String, St
                 var focusTarget = globalThis.__obscura_interactiveHost(el) || (el.closest && el.closest('[tabindex]'));
                 if (focusTarget && !globalThis.__obscura_isDisabled(focusTarget)) focusTarget.focus();
             }}
-            if (!el.isConnected) return "ok";
+            if (!el.isConnected) {{ globalThis.__obscura_releasePointer(1); return "ok"; }}
             fire(PointerEvent, 'pointerup', Object.assign({{buttons:0,pressure:0}}, ptr));
             globalThis.__obscura_releasePointer(1);
             fire(MouseEvent, 'mouseup', {{buttons:0}});
@@ -3478,6 +3478,24 @@ mod tests {
             }
         });
         (base, rx)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn click_releases_capture_when_the_press_removes_the_target() {
+        let mut state = BrowserState::new(None, None, false);
+        tool_tab_new(&json!({"url":"data:text/html,<div id=list><button id=item>Item</button></div><button id=next>Next</button>"}), &mut state).await.unwrap();
+        evaluate_tool_script(state.page_mut(), r#"(function(){
+            var list = document.getElementById('list'), item = document.getElementById('item');
+            item.addEventListener('pointerdown', function(e){ list.setPointerCapture(e.pointerId); item.remove(); });
+            window.pressed = 0;
+            document.getElementById('next').addEventListener('pointerdown', function(){ window.pressed++; });
+            return true;
+        })()"#).unwrap();
+        tool_click(&json!({"selector":"#item"}), &mut state).await.unwrap();
+        tool_click(&json!({"selector":"#next"}), &mut state).await.unwrap();
+        assert_eq!(evaluate_tool_script(state.page_mut(), "window.pressed").unwrap().as_f64(), Some(1.0),
+            "a capture left over from the first click must not swallow the next press");
+        tool_close(&mut state).unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
