@@ -107,6 +107,11 @@ Navigate first, then inspect or interact with the current page. Refresh a
 snapshot or interactive-element listing after navigation, clicking, scrolling,
 or a framework rerender because element references may have changed.
 
+With `obscura mcp --agent`, action replies already report changed controls
+(with stable refs), console errors, and failed requests, so skip the
+follow-up snapshot unless you need page text. Batch known steps with
+`browser_run`.
+
 Render-enabled MCP builds expose `browser_screenshot` as an MCP PNG image and
 `browser_pdf` as an embedded PDF resource. MCP does not stream screencast
 frames; choose CDP for that workflow.
