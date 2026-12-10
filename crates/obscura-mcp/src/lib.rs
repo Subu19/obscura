@@ -1104,7 +1104,24 @@ async fn tool_click(args: &Value, state: &mut BrowserState) -> Result<String, St
         r#"(function(){{
             var el = document.querySelector({sel});
             if (!el) return "error:element not found";
-            el.click();
+            // Widgets such as Radix open on pointerdown, not click.
+            var r = el.getBoundingClientRect ? el.getBoundingClientRect() : {{left:0,top:0,width:0,height:0}};
+            var init = {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:r.left+r.width/2,clientY:r.top+r.height/2,button:0,detail:1}};
+            var fire = function(Ctor, type, extra) {{
+                var target = Ctor === PointerEvent ? globalThis.__obscura_pointerTarget(1, el) : el;
+                return globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new Ctor(type, Object.assign({{}}, init, extra))));
+            }};
+            var ptr = {{pointerId:1,pointerType:'mouse',isPrimary:true}};
+            fire(PointerEvent, 'pointerdown', Object.assign({{buttons:1,pressure:0.5}}, ptr));
+            if (fire(MouseEvent, 'mousedown', {{buttons:1}})) {{
+                var focusTarget = globalThis.__obscura_interactiveHost(el) || (el.closest && el.closest('[tabindex]'));
+                if (focusTarget && !globalThis.__obscura_isDisabled(focusTarget)) focusTarget.focus();
+            }}
+            if (!el.isConnected) return "ok";
+            fire(PointerEvent, 'pointerup', Object.assign({{buttons:0,pressure:0}}, ptr));
+            globalThis.__obscura_releasePointer(1);
+            fire(MouseEvent, 'mouseup', {{buttons:0}});
+            if (el.isConnected) el.click();
             return "ok";
         }})()"#,
         sel = serde_json::to_string(&selector).unwrap()
@@ -3461,6 +3478,28 @@ mod tests {
             }
         });
         (base, rx)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn click_dispatches_pointer_sequence_and_honours_capture() {
+        let mut state = BrowserState::new(None, None, false);
+        tool_tab_new(&json!({"url":"data:text/html,<button id=t>Open</button>"}), &mut state).await.unwrap();
+        evaluate_tool_script(state.page_mut(), r#"(function(){
+            var t = document.getElementById('t'); window.log = [];
+            ['pointerdown','mousedown','pointerup','mouseup','click','gotpointercapture','lostpointercapture']
+                .forEach(function(type){ t.addEventListener(type, function(e){ log.push(type + (e.isTrusted ? '' : '!')); }); });
+            t.addEventListener('pointerdown', function(e){
+                if (e.button === 0 && e.pointerType === 'mouse') { t.setPointerCapture(e.pointerId); window.held = t.hasPointerCapture(e.pointerId); }
+            });
+            return true;
+        })()"#).unwrap();
+        tool_click(&json!({"selector":"#t"}), &mut state).await.unwrap();
+        assert_eq!(
+            evaluate_tool_script(state.page_mut(), "[window.held, window.log, document.getElementById('t').hasPointerCapture(1)]").unwrap(),
+            // The final click still comes from el.click(), so it stays untrusted as before.
+            json!([true, ["pointerdown","mousedown","gotpointercapture","pointerup","lostpointercapture","mouseup","click!"], false])
+        );
+        tool_close(&mut state).unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -807,6 +807,39 @@ async fn checkbox_activation_bypasses_framework_checked_setter() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn pointer_capture_retargets_pointer_events_until_release() {
+    let (mut ctx, sid) = setup().await;
+    evaluate(
+        &mut ctx,
+        2,
+        r#"(() => {
+            const captor = document.getElementById('box');
+            const other = document.getElementById('page');
+            globalThis.hit = captor;
+            document.elementFromPoint = () => globalThis.hit;
+            globalThis.seen = [];
+            for (const [name, el] of [['captor', captor], ['other', other]]) {
+                for (const type of ['pointermove', 'pointerup', 'mouseup', 'gotpointercapture', 'lostpointercapture']) {
+                    el.addEventListener(type, e => { if (e.currentTarget === el) seen.push(name + ':' + type); });
+                }
+            }
+            captor.addEventListener('pointerdown', e => captor.setPointerCapture(e.pointerId));
+        })()"#,
+        &sid,
+    ).await;
+    cdp(&mut ctx, 3, "Input.dispatchMouseEvent", json!({"type": "mousePressed", "x": 10, "y": 10, "button": "left"}), &sid).await;
+    evaluate(&mut ctx, 4, "globalThis.hit = document.getElementById('page'); true", &sid).await;
+    cdp(&mut ctx, 5, "Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": 12, "y": 12, "button": "left", "buttons": 1}), &sid).await;
+    cdp(&mut ctx, 6, "Input.dispatchMouseEvent", json!({"type": "mouseReleased", "x": 12, "y": 12, "button": "left"}), &sid).await;
+    let result = evaluate(&mut ctx, 7, "[seen, document.getElementById('box').hasPointerCapture(1)]", &sid).await;
+    assert_eq!(result["result"]["value"], json!([
+        ["captor:gotpointercapture", "captor:pointermove", "captor:pointerup",
+         "captor:lostpointercapture", "other:mouseup"],
+        false
+    ]));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn second_click_dispatches_dblclick() {
     let (mut ctx, sid) = setup().await;
     evaluate(
