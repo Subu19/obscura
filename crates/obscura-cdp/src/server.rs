@@ -1840,11 +1840,12 @@ fn sync_live_page_background_events(ctx: &mut CdpContext) {
         else {
             continue;
         };
-        let (frame_id, page_url, network_events, same_document_navigation) = {
+        let (frame_id, page_url, network_events, same_document_navigation, downloads) = {
             let Some(page) = ctx.get_page_mut(&page_id) else {
                 continue;
             };
             page.sync_js_network_events();
+            let downloads = page.js.as_ref().map(|js| js.take_pending_downloads()).unwrap_or_default();
             // Timer-driven history changes need the same notification as
             // Runtime.evaluate, even when the client is only waiting for an
             // event. Leave document navigations to the interception loop.
@@ -1854,8 +1855,10 @@ fn sync_live_page_background_events(ctx: &mut CdpContext) {
                 page.url_string(),
                 page.network_events.drain(..).collect::<Vec<_>>(),
                 same_document_navigation,
+                downloads,
             )
         };
+        emit_downloads(ctx, &frame_id, downloads);
         if same_document_navigation {
             crate::domains::page::emit_same_document_navigation(
                 ctx, &session_id, &frame_id, &page_url,
@@ -1872,6 +1875,40 @@ fn sync_live_page_background_events(ctx: &mut CdpContext) {
             );
         }
         crate::domains::page::emit_deferred_load_events(ctx, &page_id);
+    }
+}
+
+/// Chrome's sequence for a finished download: Browser.downloadWillBegin, then
+/// Browser.downloadProgress with state completed (or canceled when denied or
+/// the write fails). Bytes go to downloadPath/<guid> for allowAndName and
+/// downloadPath/<suggestedFilename> for allow.
+fn emit_downloads(ctx: &mut CdpContext, frame_id: &str, downloads: Vec<obscura_js::ops::PendingDownload>) {
+    let Some(behavior) = ctx.download_behavior.clone() else { return };
+    for download in downloads {
+        let guid = uuid::Uuid::new_v4().to_string();
+        let total = download.bytes.len();
+        let file = match (behavior.behavior.as_str(), behavior.download_path.as_deref()) {
+            ("allowAndName", Some(dir)) => Some(std::path::Path::new(dir).join(&guid)),
+            ("allow", Some(dir)) => Some(std::path::Path::new(dir).join(&download.suggested_filename)),
+            _ => None,
+        };
+        let completed = file.is_some_and(|path| {
+            path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+                && std::fs::write(&path, &download.bytes).is_ok()
+        });
+        if !behavior.events_enabled { continue; }
+        ctx.pending_events.push(crate::types::CdpEvent::new("Browser.downloadWillBegin", json!({
+            "frameId": frame_id,
+            "guid": guid,
+            "url": download.url,
+            "suggestedFilename": download.suggested_filename,
+        })));
+        ctx.pending_events.push(crate::types::CdpEvent::new("Browser.downloadProgress", json!({
+            "guid": guid,
+            "totalBytes": total,
+            "receivedBytes": if completed { total } else { 0 },
+            "state": if completed { "completed" } else { "canceled" },
+        })));
     }
 }
 
@@ -2719,7 +2756,7 @@ fn fast_path_response(
         "Browser.getVersion" => {
             Some(crate::domains::browser::version(user_agent))
         }
-        "Browser.setDownloadBehavior" | "Browser.getWindowBounds" => {
+        "Browser.getWindowBounds" => {
             Some(json!({}))
         }
         _ => None,
@@ -4261,6 +4298,44 @@ mod tests {
         ctx.pending_events.clear();
         super::sync_live_page_background_events(&mut ctx);
         assert!(ctx.pending_events.is_empty(), "load events must not repeat");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blob_download_link_emits_browser_download_events_and_writes_bytes() {
+        use crate::types::CdpRequest;
+        let dir = std::env::temp_dir().join(format!("obscura-dl-{}", uuid::Uuid::new_v4()));
+        let mut ctx = crate::dispatch::CdpContext::new();
+        let page_id = ctx.create_page();
+        let session = format!("{page_id}-session");
+        ctx.sessions.insert(session.clone(), page_id.clone());
+        ctx.get_page_mut(&page_id).unwrap().navigate("data:text/html,<body></body>").await.unwrap();
+        let send = |method: &str, params: serde_json::Value, session_id: Option<String>| CdpRequest {
+            id: 1, method: method.into(), params, session_id,
+        };
+        crate::dispatch::dispatch(&send("Browser.setDownloadBehavior", json!({
+            "behavior": "allowAndName", "downloadPath": dir.to_string_lossy(), "eventsEnabled": true,
+        }), None), &mut ctx).await;
+        // FileSaver (jsPDF save) style: a detached anchor and a dispatched click.
+        let response = crate::dispatch::dispatch(&send("Runtime.evaluate", json!({
+            "expression": "(function(){ var a = document.createElement('a'); \
+                a.href = URL.createObjectURL(new Blob([new Uint8Array([37, 80, 68, 70, 0, 255])])); \
+                a.download = 'inv/1.pdf'; a.dispatchEvent(new MouseEvent('click')); return true; })()",
+            "returnByValue": true,
+        }), Some(session)), &mut ctx).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        ctx.pending_events.clear();
+        super::sync_live_page_background_events(&mut ctx);
+        let begin = ctx.pending_events.iter().find(|event| event.method == "Browser.downloadWillBegin")
+            .expect("downloadWillBegin");
+        assert_eq!(begin.params["suggestedFilename"], "inv_1.pdf");
+        assert_eq!(begin.params["frameId"], json!(ctx.get_page(&page_id).unwrap().frame_id));
+        assert!(begin.session_id.is_none(), "Playwright listens on the browser session");
+        let guid = begin.params["guid"].as_str().unwrap().to_string();
+        let progress = ctx.pending_events.iter().find(|event| event.method == "Browser.downloadProgress")
+            .expect("downloadProgress");
+        assert_eq!(progress.params["state"], "completed");
+        assert_eq!(std::fs::read(dir.join(guid)).unwrap(), vec![37, 80, 68, 70, 0, 255]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "current_thread")]

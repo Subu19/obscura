@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use obscura_browser::{BrowserContext, Page};
 use obscura_js::ops::InterceptedRequest;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::domains;
 use crate::domains::fetch::FetchInterceptState;
@@ -54,6 +54,26 @@ pub(crate) struct ExecutionContextRecord {
 
 pub(crate) type InterruptRoutes = Arc<std::sync::Mutex<HashMap<String, String>>>;
 
+#[derive(Debug, Clone)]
+pub(crate) struct DownloadBehavior {
+    pub behavior: String,
+    pub download_path: Option<String>,
+    pub events_enabled: bool,
+}
+
+impl DownloadBehavior {
+    /// Browser.setDownloadBehavior has eventsEnabled; the deprecated Page
+    /// variant always reported events.
+    pub(crate) fn from_params(params: &Value, browser: bool) -> Option<Self> {
+        let behavior = params.get("behavior")?.as_str()?.to_string();
+        Some(Self {
+            behavior,
+            download_path: params.get("downloadPath").and_then(Value::as_str).map(String::from),
+            events_enabled: !browser || params.get("eventsEnabled").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+}
+
 pub struct CdpContext {
     pub pages: Vec<Page>,
     pub sessions: HashMap<String, String>, // session_id -> page_id
@@ -74,6 +94,8 @@ pub struct CdpContext {
     pub(crate) dom_documents: HashMap<Option<String>, domains::dom::DomDocument>,
     pub(crate) pressed_mouse_frames: HashMap<String, u32>,
     pub(crate) hovered_mouse_frames: HashMap<String, Vec<u32>>,
+    /// Last Browser/Page.setDownloadBehavior. None drops downloads, as before.
+    pub(crate) download_behavior: Option<DownloadBehavior>,
     pub(crate) pending_beforeunload_close: HashMap<String, Option<String>>,
     #[cfg(feature = "render")]
     pub(crate) screencasts: HashMap<String, ScreencastState>,
@@ -198,6 +220,7 @@ impl CdpContext {
             dom_documents: HashMap::new(),
             pressed_mouse_frames: HashMap::new(),
             hovered_mouse_frames: HashMap::new(),
+            download_behavior: None,
             pending_beforeunload_close: HashMap::new(),
             #[cfg(feature = "render")]
             screencasts: HashMap::new(),
@@ -917,6 +940,10 @@ pub(crate) async fn dispatch_with_deferred(
 
     let result = match domain {
         "Target" => domains::target::handle(method, &req.params, ctx, &req.session_id).await,
+        "Browser" if method == "setDownloadBehavior" => {
+            ctx.download_behavior = DownloadBehavior::from_params(&req.params, true);
+            Ok(serde_json::json!({}))
+        }
         "Browser" => domains::browser::handle(method, &req.params,
             domains::browser::user_agent(&ctx.default_context)).await,
         "Page" => domains::page::handle(method, &req.params, ctx, &req.session_id).await,

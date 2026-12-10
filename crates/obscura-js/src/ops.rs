@@ -163,6 +163,15 @@ pub struct JsNetworkEvent {
     pub error_text: Option<String>,
 }
 
+/// A download started by activating `<a download>` with a blob: or data: href.
+/// The CDP layer drains these into Browser.downloadWillBegin/downloadProgress.
+#[derive(Debug, Clone)]
+pub struct PendingDownload {
+    pub url: String,
+    pub suggested_filename: String,
+    pub bytes: Vec<u8>,
+}
+
 #[cfg(feature = "render")]
 pub use obscura_render::ImageRequestProfile;
 
@@ -589,6 +598,7 @@ pub struct ObscuraState {
     // drained by the Page into its network_events so the CDP layer emits
     // Network.requestWillBeSent / responseReceived for them (issue #406).
     pub js_network_events: Vec<JsNetworkEvent>,
+    pub pending_downloads: Vec<PendingDownload>,
     // Frame documents that have been fetched and are waiting for a realm.
     // Building one needs the whole runtime, which an op cannot reach, so
     // `op_frame_document_ready` queues here and the Page drains it between
@@ -913,6 +923,7 @@ impl ObscuraState {
             network_response_body_order: VecDeque::new(),
             fetched_urls: Vec::new(),
             js_network_events: Vec::new(),
+            pending_downloads: Vec::new(),
             pending_frames: Vec::new(),
             pending_frame_bytes: 0,
             frame_id_counter: 0,
@@ -9455,6 +9466,7 @@ pub fn build_extension() -> Extension {
         op_text_decode(),
         op_url_encode_query(),
         op_set_focused(),
+        op_start_download(),
         op_begin_render_task(),
     ];
     #[cfg(all(feature = "native-webgl", target_os = "linux"))]
@@ -11214,6 +11226,22 @@ fn op_computed_style(
         }
     }
     serde_json::json!([true, object]).to_string()
+}
+
+// Downloads are page-level (Browser.downloadWillBegin carries the page frame),
+// so they queue on the page state whichever realm started them.
+#[op2(fast)]
+fn op_start_download(
+    state: &OpState,
+    #[string] url: String,
+    #[string] suggested_filename: String,
+    #[buffer] bytes: &[u8],
+) {
+    const MAX_PENDING_DOWNLOADS: usize = 32;
+    let Some(shared) = state.try_borrow::<SharedState>().cloned() else { return };
+    let Ok(mut state) = shared.try_borrow_mut() else { return };
+    if state.pending_downloads.len() >= MAX_PENDING_DOWNLOADS { return; }
+    state.pending_downloads.push(PendingDownload { url, suggested_filename, bytes: bytes.to_vec() });
 }
 
 #[op2(fast)]
