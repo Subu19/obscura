@@ -102,8 +102,10 @@ pub struct BrowserState {
     console_total: usize,
     console_footer_seen: usize,
     console_tool_seen: usize,
-    network_footer_seen: usize,
-    network_tool_seen: usize,
+    /// Request id of the last network entry reported; ids are unique per
+    /// page, so a cursor from a replaced document or another tab starts over.
+    network_footer_seen: Option<String>,
+    network_tool_seen: Option<String>,
 }
 
 impl BrowserState {
@@ -138,8 +140,8 @@ impl BrowserState {
             console_total: 0,
             console_footer_seen: 0,
             console_tool_seen: 0,
-            network_footer_seen: 0,
-            network_tool_seen: 0,
+            network_footer_seen: None,
+            network_tool_seen: None,
         }
     }
 
@@ -849,11 +851,14 @@ fn handle_tools_list(id: Value, slim: bool, agent: bool) -> RpcResponse {
         }));
     }
 
-    if slim {
+    // Agent mode lists the short set too: the list is paid for in tokens every
+    // session, and unlisted tools stay callable.
+    if slim || agent {
         tools.retain(|tool| matches!(tool["name"].as_str(),
             Some("browser_navigate" | "browser_snapshot" | "browser_click" | "browser_fill"
                 | "browser_evaluate" | "browser_wait_for" | "browser_markdown"
-                | "browser_screenshot" | "browser_close" | "browser_run")));
+                | "browser_screenshot" | "browser_close" | "browser_run"))
+            || agent && matches!(tool["name"].as_str(), Some("browser_press_key" | "browser_select_option")));
     }
 
     RpcResponse::ok(id, json!({ "tools": tools }))
@@ -930,13 +935,17 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         _ => Err(format!("Unknown tool: {name}")),
     };
 
-    let result = match result {
-        Ok(mut content) if state.agent_mode && !state.in_batch && AGENT_ACTION_TOOLS.contains(&name) => {
-            content.push_str(&agent_footer(state).await);
-            Ok(content)
-        }
-        other => other,
-    };
+    let result = if state.agent_mode {
+        // The agent sent a ref; echo that, not the selector it resolves to.
+        let echo = |text: String| match args.get("ref").and_then(Value::as_str) {
+            Some(reference) => text.replace(&format!("'[data-obscura-ref=\"{reference}\"]'"), reference),
+            None => text,
+        };
+        // A failed batch still changed the page up to the failing step.
+        let report = !state.in_batch && AGENT_ACTION_TOOLS.contains(&name) && (result.is_ok() || name == "browser_run");
+        let footer = if report { agent_footer(state).await } else { String::new() };
+        result.map(|content| echo(content) + &footer).map_err(|error| echo(error) + &footer)
+    } else { result };
     match result {
         Ok(content) => RpcResponse::ok(id, json!({
             "content": [{ "type": "text", "text": content }]
@@ -1455,8 +1464,8 @@ fn tool_close(state: &mut BrowserState) -> Result<String, String> {
     state.console_total = 0;
     state.console_footer_seen = 0;
     state.console_tool_seen = 0;
-    state.network_footer_seen = 0;
-    state.network_tool_seen = 0;
+    state.network_footer_seen = None;
+    state.network_tool_seen = None;
     state.last_view = None;
     state.last_location = None;
     state.interactive_refs.clear();
@@ -1559,8 +1568,15 @@ fn interactive_lines(state: &BrowserState, context: &obscura_browser::accessibil
             .unwrap_or_else(|| extract_text(dom, id, Some(context)).trim().to_string());
         let label = preview(&label);
         let role = ax["role"]["value"].as_str().unwrap_or("generic");
-        let mut line = format!("ref={reference} {tag} {label:?} role={role}");
-        if let Some(kind) = node.get_attribute("type") { line.push_str(&format!(" type={:?}", preview(kind))); }
+        let kind = node.get_attribute("type");
+        let mut line = format!("ref={reference} {tag} {label:?}");
+        // Agent mode drops what the tag already says (button role=button type="button").
+        let implied_role = role == tag || kind == Some(role) || matches!((tag, role),
+            ("a", "link") | ("input", "textbox") | ("textarea", "textbox") | ("select", "combobox"));
+        if !(state.agent_mode && implied_role) { line.push_str(&format!(" role={role}")); }
+        if let Some(kind) = kind.filter(|kind| !(state.agent_mode && matches!(*kind, "button" | "text"))) {
+            line.push_str(&format!(" type={:?}", preview(kind)));
+        }
         if let Some(name) = node.get_attribute("name") { line.push_str(&format!(" name={:?}", preview(name))); }
         if let Some(value) = ax["value"]["value"].as_str() { line.push_str(&format!(" value={:?}", preview(value))); }
         if let Some(properties) = ax["properties"].as_array() {
@@ -1660,10 +1676,14 @@ fn rebuild_stable_refs(state: &mut BrowserState) -> Result<(), String> {
 const AGENT_ACTION_TOOLS: &[&str] = &[
     "browser_navigate", "browser_click", "browser_fill", "browser_type", "browser_press_key",
     "browser_select_option", "browser_back", "browser_forward", "browser_reload",
-    "browser_fill_form", "browser_run",
+    "browser_fill_form", "browser_run", "browser_tab_new", "browser_tab_switch",
+    "browser_wait_for", "browser_wait_for_text", "browser_wait_for_function",
 ];
 /// Longest wait for the page to react to an action before diffing it.
 const AGENT_SETTLE_MS: u64 = 300;
+/// The page counts as settled once no task has run for this long, so a
+/// polling timer or a far-off timeout does not cost the full wait.
+const AGENT_QUIET_MS: u64 = 80;
 const AGENT_DELTA_LINES: usize = 40;
 const AGENT_LOG_LINES: usize = 5;
 
@@ -1676,7 +1696,8 @@ async fn agent_footer(state: &mut BrowserState) -> String {
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() { break; }
-        let turn = tokio::time::timeout(remaining, state.page_mut().run_autonomous_event_loop_turn()).await;
+        let quiet = remaining.min(std::time::Duration::from_millis(AGENT_QUIET_MS));
+        let turn = tokio::time::timeout(quiet, state.page_mut().run_autonomous_event_loop_turn()).await;
         let idle = matches!(turn, Ok(Ok(true)));
         let finished = state.finish_active_page_turn(idle).await;
         if !matches!(turn, Ok(Ok(_))) || !matches!(finished, Ok(false)) { break; }
@@ -1702,17 +1723,24 @@ async fn agent_footer(state: &mut BrowserState) -> String {
         .filter(|message| message.starts_with("[error]")).collect();
     out.push_str(&log_block("Console errors", &errors));
     state.console_footer_seen = state.console_total;
-    let seen = state.network_footer_seen;
+    let seen = state.network_footer_seen.take();
     let page = state.page_mut();
     page.sync_js_network_events();
-    let failed: Vec<String> = page.network_events.iter().skip(if page.network_events.len() < seen { 0 } else { seen })
+    let failed: Vec<String> = network_since(&page.network_events, seen.as_deref()).iter()
         .filter(|event| event.status >= 400 || event.error_text.is_some())
         .map(|event| format!("[{}] {} {}{}", event.status, event.method, truncate(&event.url, 200),
             event.error_text.as_deref().map(|error| format!(" {error}")).unwrap_or_default()))
         .collect();
-    state.network_footer_seen = state.page_mut().network_events.len();
+    state.network_footer_seen = state.page_mut().network_events.last().map(|event| event.request_id.clone());
     out.push_str(&log_block("Failed requests", &failed.iter().collect::<Vec<_>>()));
     out
+}
+
+/// Entries after the one `cursor` names. Navigation empties the list, so a
+/// cursor that is no longer in it means every entry is new.
+fn network_since<'a>(events: &'a [obscura_browser::NetworkEvent], cursor: Option<&str>) -> &'a [obscura_browser::NetworkEvent] {
+    let start = cursor.and_then(|id| events.iter().rposition(|event| event.request_id == id)).map_or(0, |index| index + 1);
+    &events[start..]
 }
 
 fn line_ref(line: &str) -> &str { line.split(' ').next().unwrap_or(line) }
@@ -1730,7 +1758,7 @@ fn view_delta(previous: Option<&[String]>, now: &[String]) -> String {
     let mut out = String::from(if previous.is_some() { "\nControls changed:" } else { "\nControls:" });
     for line in added.iter().take(AGENT_DELTA_LINES) { out.push_str("\n+ "); out.push_str(line); }
     if added.len() > AGENT_DELTA_LINES {
-        out.push_str(&format!("\n...{} more (browser_interactive_elements)", added.len() - AGENT_DELTA_LINES));
+        out.push_str(&format!("\n...{} more (browser_snapshot)", added.len() - AGENT_DELTA_LINES));
     }
     // A route change removes most of the page; a count is enough then.
     if removed.len() > 10 {
@@ -1770,16 +1798,14 @@ fn tool_network_since(args: &Value, state: &mut BrowserState) -> Result<String, 
     let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
     let failed_only = args.get("failed_only").and_then(Value::as_bool).unwrap_or(false);
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-    let seen = if all { 0 } else { state.network_tool_seen };
+    let seen = state.network_tool_seen.take().filter(|_| !all);
     let page = state.page_mut();
     page.sync_js_network_events();
-    let start = if page.network_events.len() < seen { 0 } else { seen };
-    let lines: Vec<String> = page.network_events[start..].iter()
+    let lines: Vec<String> = network_since(&page.network_events, seen.as_deref()).iter()
         .filter(|event| !failed_only || event.status >= 400 || event.error_text.is_some())
         .map(|event| format!("[{}] {} {} ({}B)", event.status, event.method, event.url, event.body_size))
         .collect();
-    let total = page.network_events.len();
-    state.network_tool_seen = total;
+    state.network_tool_seen = page.network_events.last().map(|event| event.request_id.clone());
     if lines.is_empty() { return Ok("No new network requests.".to_string()); }
     let skipped = lines.len().saturating_sub(limit);
     let body = lines[skipped..].join("\n");
@@ -1806,6 +1832,9 @@ async fn tool_run(args: &Value, state: &mut BrowserState) -> Result<String, Stri
         if result["isError"] == true { out.push(format!("Stopped at step {}.", index + 1)); break; }
     }
     state.in_batch = false;
+    if out.last().is_some_and(|line| line.starts_with("Stopped at step") || line.contains(". invalid step:")) {
+        return Err(out.join("\n"));
+    }
     Ok(out.join("\n"))
 }
 
@@ -3747,7 +3776,7 @@ mod tests {
         assert!(navigated.contains("\nControls:\n+ ref=e1 button \"Add\""), "{navigated}");
         let (clicked, failed) = call(&mut state, "browser_click", json!({"ref": "e1"})).await;
         assert!(!failed, "{clicked}");
-        assert!(clicked.starts_with("Clicked '[data-obscura-ref=\"e1\"]'"), "{clicked}");
+        assert!(clicked.starts_with("Clicked e1\n"), "{clicked}");
         assert!(clicked.contains("Controls changed:\n+ ref=e3 button \"Added\""), "{clicked}");
         assert!(clicked.contains("Console errors (1):\n  [error] boom"), "{clicked}");
         // Refs survive: e1 still names the same button after the page changed.
@@ -3772,12 +3801,85 @@ mod tests {
             {"tool": "browser_click", "arguments": {"selector": "#missing"}},
             {"tool": "browser_click", "arguments": {"selector": "#add"}},
         ]})).await;
-        assert!(!failed, "{reply}");
+        assert!(failed, "a stopped batch is an error: {reply}");
         assert!(reply.contains("1. browser_navigate: Navigated to"), "{reply}");
         assert!(reply.contains("2. browser_fill: Filled '#name' with value\n3. browser_click: Clicked '#add'\n4. browser_click: Error: Element not found: #missing\nStopped at step 4."), "{reply}");
         assert_eq!(reply.matches("Controls").count(), 1, "one change report per batch: {reply}");
         assert!(reply.contains("value=\"Ada\""), "{reply}");
         assert_eq!(evaluate_tool_script(state.page_mut(), "document.querySelectorAll('button').length").unwrap().as_f64(), Some(2.0));
+        tool_close(&mut state).unwrap();
+    }
+
+    /// Serves /a and /b (each loading scripts) and 404s any path with "missing".
+    async fn agent_site() -> String {
+        use tokio::io::AsyncReadExt;
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                    let path = request.split(' ').nth(1).unwrap_or("/");
+                    let (status, kind, body) = if path.contains("missing") { ("404 Not Found", "text/plain", "") }
+                        else if path == "/a" { ("200 OK", "text/html", "<script src=/1.js></script><script src=/2.js></script><script src=/3.js></script><button>A</button>") }
+                        else if path == "/b" { ("200 OK", "text/html", "<script src=/missing.js></script><script src=/1.js></script><script src=/2.js></script><script src=/3.js></script><button>B</button>") }
+                        else { ("200 OK", "text/javascript", "") };
+                    let _ = socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_mode_reports_failed_requests_of_each_new_page() {
+        let base = agent_site().await;
+        let mut state = BrowserState::new(None, None, false);
+        state.agent_mode = true;
+        let (first, _) = call(&mut state, "browser_navigate", json!({"url": format!("{base}/a")})).await;
+        assert!(!first.contains("Failed requests"), "{first}");
+        let (second, _) = call(&mut state, "browser_navigate", json!({"url": format!("{base}/b")})).await;
+        assert!(second.contains("Failed requests (1):") && second.contains("/missing.js"), "{second}");
+        let (network, _) = call(&mut state, "browser_network_requests", json!({"failed_only": true})).await;
+        assert!(network.contains("/missing.js"), "{network}");
+        tool_close(&mut state).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_mode_reports_uncaught_errors_and_does_not_wait_on_timers() {
+        let mut state = BrowserState::new(None, None, false);
+        state.agent_mode = true;
+        call(&mut state, "browser_navigate", json!({"url": "data:text/html,<button id=late onclick=\"setTimeout(function(){document.body.appendChild(document.createElement('button')).textContent='Later';throw new Error('late failure')},20)\">Go</button><script>setInterval(function(){},1000)</script>"})).await;
+        let started = std::time::Instant::now();
+        let (clicked, _) = call(&mut state, "browser_click", json!({"ref": "e1"})).await;
+        let elapsed = started.elapsed();
+        assert!(clicked.starts_with("Clicked e1\n"), "{clicked}");
+        assert!(clicked.contains("+ ref=e2 button \"Later\""), "a short timer's render is still seen: {clicked}");
+        assert!(clicked.contains("late failure"), "{clicked}");
+        assert!(elapsed < std::time::Duration::from_millis(250), "a 1 s interval must not cost the full settle: {elapsed:?}");
+        tool_close(&mut state).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_mode_lists_the_short_tool_set_and_lean_lines() {
+        let names: Vec<String> = handle_tools_list(json!(1), false, true).result.unwrap()["tools"]
+            .as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect();
+        assert!(names.len() <= 12 && names.iter().any(|name| name == "browser_press_key"), "{names:?}");
+        let page = "data:text/html,<button type=button>Go</button><a href=/x>Link</a><input type=checkbox><div role=tab tabindex=0>Tab</div>";
+        let mut state = BrowserState::new(None, None, false);
+        let (plain, _) = {
+            call(&mut state, "browser_navigate", json!({"url": page})).await;
+            call(&mut state, "browser_interactive_elements", json!({})).await
+        };
+        assert!(plain.contains("button \"Go\" role=button type=\"button\""), "plain replies keep their format: {plain}");
+        state.agent_mode = true;
+        let (lean, _) = call(&mut state, "browser_navigate", json!({"url": page})).await;
+        assert!(lean.contains("button \"Go\"\n") && lean.contains("a \"Link\"\n"), "{lean}");
+        assert!(lean.contains("type=\"checkbox\"") && !lean.contains("role=checkbox"), "{lean}");
+        assert!(lean.contains("div \"Tab\" role=tab"), "{lean}");
         tool_close(&mut state).unwrap();
     }
 

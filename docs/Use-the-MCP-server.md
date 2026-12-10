@@ -26,10 +26,13 @@ close, plus screenshot in render builds. Other tools can still be called by
 name, so this flag reduces tool-schema context rather than restricting access.
 It works with both stdio and HTTP; the default tool list is unchanged.
 
-For fewer round trips and tokens, add `--agent` (it combines with `--slim`):
+For fewer round trips and tokens, add `--agent`:
+
+- It lists the short `--slim` tool set plus `browser_press_key`,
+  `browser_select_option` and `browser_run`. Unlisted tools stay callable.
 
 - Action tools (navigate, click, fill, type, press_key, select_option, back,
-  forward, reload, fill_form) wait briefly for the page to react, then end
+  forward, reload, fill_form, tab_new, tab_switch, wait_for*) wait briefly for the page to react, then end
   their reply with what changed: the URL or title if it moved, added or
   changed controls with their refs, refs that disappeared, new console
   errors, and failed requests. You usually don't need a follow-up snapshot.
@@ -39,7 +42,10 @@ For fewer round trips and tokens, add `--agent` (it combines with `--slim`):
   entries since the previous call. Pass `all: true` for the full history,
   `limit`, and `errors_only` / `failed_only` to filter.
 - `browser_run` runs several tool calls in order, stops at the first error,
-  and returns one reply with a single change report.
+  and returns one reply with a single change report. A stopped batch is
+  flagged as an error and still reports what changed.
+- Control lines omit what the tag already says (`button "Save"`, not
+  `button "Save" role=button type="button"`).
 
 Without `--agent`, replies are unchanged.
 
