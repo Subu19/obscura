@@ -1706,9 +1706,10 @@ pub async fn handle(
             Ok(json!({}))
         }
         "setInterceptFileChooserDialog" => Ok(json!({})),
-        // Obscura does not download files to disk, so there is no behavior to
-        // configure; ack it so clients that set it do not warn (issue #340).
-        "setDownloadBehavior" => Ok(json!({})),
+        "setDownloadBehavior" => {
+            ctx.download_behavior = crate::dispatch::DownloadBehavior::from_params(params, false);
+            Ok(json!({}))
+        }
         // Obscura never enforces Content-Security-Policy: it reports no
         // securitypolicyviolation and blocks no resource, so a document's CSP
         // already has no effect on fetches or script execution. There is

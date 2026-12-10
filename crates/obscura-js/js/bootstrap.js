@@ -4853,7 +4853,11 @@ class Element extends Node {
     _eventTargetRemove(this, type, handler, opts);
   }
   dispatchEvent(event) {
-    return _domEventDispatch(this, event, true);
+    const result = _domEventDispatch(this, event, true);
+    // A dispatched click runs activation behaviour too (FileSaver/jsPDF rely
+    // on it for <a download>); only the download case is handled here.
+    if (result && event.type === 'click' && event instanceof MouseEvent) _startAnchorDownload(this);
+    return result;
   }
   _resolveInlineHandler(name) {
     if (!_scriptingEnabled) return null;
@@ -4956,6 +4960,7 @@ class Element extends Node {
       const link = this.tagName === 'A' ? this : (this.closest ? this.closest('a[href]') : null);
       if (link) {
         const href = link.getAttribute('href');
+        if (_startAnchorDownload(link)) return;
         if (href && !href.startsWith('javascript:')) {
           location.assign(href);
           return;
@@ -18834,6 +18839,40 @@ globalThis.Worker = class Worker {
 };
 
 globalThis.__blobStore = globalThis.__blobStore || {};
+// Raw bytes per blob URL: __blobStore holds decoded text, which loses binary
+// data such as a generated PDF.
+const _blobObjects = new Map();
+// Download activation: <a download> with a blob: or data: href hands its bytes
+// to the host (CDP Browser.downloadWillBegin) instead of navigating.
+// shortcut: http(s) download links still navigate; add a fetch-backed path if a
+// real app needs it.
+function _startAnchorDownload(el) {
+  const link = el && (el.tagName === 'A' ? el : (el.closest ? el.closest('a[href]') : null));
+  if (!link || !link.hasAttribute('download')) return false;
+  const href = link.getAttribute('href') || '';
+  let bytes = null;
+  if (href.startsWith('blob:')) {
+    const blob = _blobObjects.get(href);
+    if (blob && blob._bytes) bytes = blob._bytes;
+    else if (globalThis.__blobStore[href] !== undefined) bytes = new TextEncoder().encode(globalThis.__blobStore[href]);
+  } else if (href.startsWith('data:')) {
+    const comma = href.indexOf(',');
+    if (comma > 0) {
+      const body = href.slice(comma + 1);
+      try {
+        bytes = /;base64$/i.test(href.slice(0, comma))
+          ? Uint8Array.from(atob(body), c => c.charCodeAt(0))
+          : new TextEncoder().encode(decodeURIComponent(body));
+      } catch (e) { bytes = null; }
+    }
+  }
+  if (!bytes) return false;
+  const fallback = href.startsWith('blob:') ? href.slice(href.lastIndexOf('/') + 1) : 'download';
+  const name = (link.getAttribute('download') || fallback).replace(/[\/\\:*?"<>|\x00-\x1f]/g, '_') || 'download';
+  __obscuraCore.ops.op_start_download(href, name, bytes);
+  return true;
+}
+globalThis.__obscura_startAnchorDownload = _startAnchorDownload;
 URL.createObjectURL = function(blob) {
   // Chrome mints blob:<document-origin>/<v4-uuid> (blob:null/<uuid> on an opaque
   // origin) and throws a TypeError on missing/non-Blob input. The old code named
@@ -18865,6 +18904,7 @@ URL.createObjectURL = function(blob) {
           return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
         });
     const id = 'blob:' + origin + '/' + uuid;
+    _blobObjects.set(id, blob);
     // Store synchronously so a Worker built from the blob URL in the same
     // tick sees its source. Blob-URL Worker construction is synchronous in
     // real browsers; the previous async blob.text().then() store raced the
@@ -18886,6 +18926,7 @@ URL.createObjectURL = function(blob) {
 };
 URL.revokeObjectURL = function(url) {
   delete globalThis.__blobStore[url];
+  _blobObjects.delete(`${url}`);
 };
 
 // Window-level scrolling (issue #468). #431 gave elements functional
