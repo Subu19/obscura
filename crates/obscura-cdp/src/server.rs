@@ -2179,6 +2179,16 @@ async fn process_with_interception(
         }
     };
 
+    // A fragment-only navigate stays in the document and fetches nothing, so
+    // the regular handler serves it without the interception pump.
+    if req.method == "Page.navigate" && send_command_response
+        && req.params.get("url").and_then(|v| v.as_str()).is_some_and(|url| ctx.get_page(&page_id)
+            .is_some_and(|page| crate::domains::page::is_fragment_navigation(page, url)))
+    {
+        process_cdp_message(text, ctx, reply_tx).await;
+        return;
+    }
+
     let page_index = ctx.pages.iter().position(|p| p.id == page_id);
     let mut page = match page_index {
         Some(idx) => ctx.pages.remove(idx),
@@ -4270,6 +4280,45 @@ mod tests {
                 .decode(events[frame]["params"]["data"].as_str().unwrap()).unwrap();
             let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
             assert_eq!(image.get_pixel(image.width()/2, image.height()/2).0, [0,0,255,255]);
+        }).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fragment_only_navigate_skips_the_interception_path() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let body = "<title>app</title>";
+                let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        tokio::task::LocalSet::new().run_until(async {
+            let mut ctx = crate::dispatch::CdpContext::new();
+            let page_id = ctx.create_page();
+            let session = Some(format!("{page_id}-session"));
+            ctx.sessions.insert(session.clone().unwrap(), page_id);
+            crate::domains::page::handle("navigate", &json!({"url": format!("{base}#/a")}), &mut ctx, &session).await.unwrap();
+            ctx.pending_events.clear();
+            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_server_tx, mut server_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (mut intercept_rx, mut paused, mut deferred) = (None, HashMap::new(), std::collections::VecDeque::new());
+            super::process_with_interception(&json!({
+                "id": 7, "method": "Page.navigate", "sessionId": session, "params": {"url": format!("{base}#/b")}
+            }).to_string(), &mut ctx, &reply_tx, &mut server_rx,
+                &mut intercept_rx, &mut paused, &mut deferred, true).await;
+            let mut messages = Vec::new();
+            while let Ok(text) = reply_rx.try_recv() {
+                messages.push(serde_json::from_str::<serde_json::Value>(&text).unwrap());
+            }
+            let reply = messages.iter().find(|message| message["id"] == 7).expect("navigate reply");
+            assert!(reply["result"]["frameId"].is_string() && reply["result"].get("loaderId").is_none(), "{reply}");
+            assert!(messages.iter().any(|message| message["method"] == "Page.navigatedWithinDocument"));
+            assert!(!messages.iter().any(|message| message["method"] == "Page.frameNavigated"));
         }).await;
     }
 
