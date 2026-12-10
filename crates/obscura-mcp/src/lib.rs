@@ -1749,10 +1749,11 @@ fn view_delta(previous: Option<&[String]>, now: &[String]) -> String {
     if added.len() > AGENT_DELTA_LINES {
         out.push_str(&format!("\n...{} more (browser_interactive_elements)", added.len() - AGENT_DELTA_LINES));
     }
-    if !removed.is_empty() {
-        let shown: Vec<&str> = removed.iter().take(AGENT_DELTA_LINES).copied().collect();
-        out.push_str(&format!("\n- gone: {}", shown.join(" ")));
-        if removed.len() > shown.len() { out.push_str(&format!(" ...{} more", removed.len() - shown.len())); }
+    // A route change removes most of the page; a count is enough then.
+    if removed.len() > 10 {
+        out.push_str(&format!("\n- gone: {} controls (their refs are stale)", removed.len()));
+    } else if !removed.is_empty() {
+        out.push_str(&format!("\n- gone: {}", removed.join(" ")));
     }
     out
 }

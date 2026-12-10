@@ -1349,6 +1349,36 @@ pub(crate) fn navigation_error_message(message: String, blocked: bool) -> String
     message
 }
 
+/// A target that equals the current URL apart from a present fragment is a
+/// same-document navigation (HTML "navigate to a fragment"), as in Chrome: no
+/// fetch and no new document. The reply has no loaderId, so clients wait for
+/// Page.navigatedWithinDocument. Hash-routed apps navigate this way, and a
+/// full reload per route cost about a second each.
+fn fragment_navigation(
+    url: &str,
+    ctx: &mut CdpContext,
+    session_id: &Option<String>,
+) -> Option<Result<Value, String>> {
+    let page = ctx.get_session_page_mut(session_id)?;
+    if !page.has_js() || page.has_pending_navigation() { return None; }
+    let target = url::Url::parse(url).ok()?;
+    let mut current = url::Url::parse(&page.url_string()).ok()?;
+    if target.fragment().is_none() || !matches!(target.scheme(), "http" | "https") { return None; }
+    let mut without_fragment = target.clone();
+    without_fragment.set_fragment(None);
+    current.set_fragment(None);
+    if without_fragment != current { return None; }
+    // The location setter applies the same rule and queues hashchange.
+    // Page::evaluate takes one expression; statements would return null unrun.
+    page.evaluate(&format!("(location.href = {}, true)", serde_json::to_string(target.as_str()).ok()?));
+    if page.has_pending_navigation() { return None; }
+    page.sync_virtual_url();
+    let frame_id = page.frame_id.clone();
+    let page_url = page.url_string();
+    emit_same_document_navigation(ctx, session_id, &frame_id, &page_url);
+    Some(Ok(json!({ "frameId": frame_id })))
+}
+
 async fn do_navigate(
     url: &str,
     params: &Value,
@@ -1371,6 +1401,12 @@ async fn do_navigate(
         return Err(
             "Page.navigate to file:// is disabled. Restart with `obscura serve --allow-file-access` to enable.".to_string()
         );
+    }
+
+    if params.get("__reload").is_none() && params.get("__method").is_none() {
+        if let Some(result) = fragment_navigation(url, ctx, session_id) {
+            return result;
+        }
     }
 
     let preload_page = ctx.get_session_page(session_id).ok_or("No page for session")?.id.clone();
@@ -1518,7 +1554,8 @@ pub async fn handle(
                 .map(|p| p.url_string())
                 .unwrap_or_else(|| "about:blank".to_string());
             let reload_params = json!({
-                "waitUntil": params.get("waitUntil").cloned().unwrap_or(json!("load"))
+                "waitUntil": params.get("waitUntil").cloned().unwrap_or(json!("load")),
+                "__reload": true,
             });
             do_navigate(&current_url, &reload_params, ctx, session_id).await
         }
@@ -2421,6 +2458,49 @@ mod tests {
         assert_eq!(page.evaluate("[globalThis.marker, history.state, globalThis.pops]"), json!([42, {"n":1}, [{"n":1}]]));
         assert!(ctx.pending_events.iter().any(|e| e.method == "Page.navigatedWithinDocument"));
         assert!(!ctx.pending_events.iter().any(|e| e.method == "Page.frameNavigated" || e.method == "Runtime.executionContextsCleared"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fragment_only_navigate_stays_in_the_document() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/app", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let served = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                served.fetch_add(1, Ordering::SeqCst);
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let body = "<title>app</title><body>";
+                let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let mut ctx = CdpContext::new();
+        let page_id = ctx.create_page();
+        let session = Some(format!("{page_id}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page_id);
+        handle("enable", &json!({}), &mut ctx, &session).await.unwrap();
+        handle("navigate", &json!({"url": format!("{base}#/home")}), &mut ctx, &session).await.unwrap();
+        let loads = requests.load(Ordering::SeqCst);
+        ctx.get_session_page_mut(&session).unwrap().evaluate(
+            "(function(){ globalThis.marker = 42; globalThis.changes = 0; addEventListener('hashchange', () => globalThis.changes++); return true; })()");
+        ctx.pending_events.clear();
+        let reply = handle("navigate", &json!({"url": format!("{base}#/todo")}), &mut ctx, &session).await.unwrap();
+        assert!(reply.get("loaderId").is_none(), "same-document navigations have no loader: {reply}");
+        assert!(ctx.pending_events.iter().any(|e| e.method == "Page.navigatedWithinDocument"));
+        assert!(!ctx.pending_events.iter().any(|e| e.method == "Page.frameNavigated"));
+        assert_eq!(requests.load(Ordering::SeqCst), loads, "no refetch");
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        page.settle(200).await;
+        assert_eq!(page.evaluate("[globalThis.marker, location.hash, globalThis.changes]"), json!([42, "#/todo", 1]));
+        // Reload and a different path still load a new document.
+        handle("reload", &json!({}), &mut ctx, &session).await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), loads + 1);
+        handle("navigate", &json!({"url": format!("{base}2#/todo")}), &mut ctx, &session).await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), loads + 2);
     }
 
     // #920: a history navigation that fails to load must not move the recorded
