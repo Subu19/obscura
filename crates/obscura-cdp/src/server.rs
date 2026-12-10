@@ -1887,15 +1887,11 @@ fn emit_downloads(ctx: &mut CdpContext, frame_id: &str, downloads: Vec<obscura_j
     for download in downloads {
         let guid = uuid::Uuid::new_v4().to_string();
         let total = download.bytes.len();
-        let file = match (behavior.behavior.as_str(), behavior.download_path.as_deref()) {
-            ("allowAndName", Some(dir)) => Some(std::path::Path::new(dir).join(&guid)),
-            ("allow", Some(dir)) => Some(std::path::Path::new(dir).join(&download.suggested_filename)),
-            _ => None,
+        let completed = match (behavior.behavior.as_str(), behavior.download_path.as_deref().map(std::path::Path::new)) {
+            ("allowAndName", Some(dir)) => std::fs::create_dir_all(dir).is_ok() && std::fs::write(dir.join(&guid), &download.bytes).is_ok(),
+            ("allow", Some(dir)) => download.write_into(dir).is_ok(),
+            _ => false,
         };
-        let completed = file.is_some_and(|path| {
-            path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
-                && std::fs::write(&path, &download.bytes).is_ok()
-        });
         if !behavior.events_enabled { continue; }
         ctx.pending_events.push(crate::types::CdpEvent::new("Browser.downloadWillBegin", json!({
             "frameId": frame_id,
@@ -2183,7 +2179,7 @@ async fn process_with_interception(
     // the regular handler serves it without the interception pump.
     if req.method == "Page.navigate" && send_command_response
         && req.params.get("url").and_then(|v| v.as_str()).is_some_and(|url| ctx.get_page(&page_id)
-            .is_some_and(|page| crate::domains::page::is_fragment_navigation(page, url)))
+            .is_some_and(|page| page.is_fragment_navigation(url)))
     {
         process_cdp_message(text, ctx, reply_tx).await;
         return;

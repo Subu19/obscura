@@ -172,6 +172,28 @@ pub struct PendingDownload {
     pub bytes: Vec<u8>,
 }
 
+impl PendingDownload {
+    /// Write the bytes into `dir` under the suggested name and return the
+    /// path. The name comes from the page, so only its final component is
+    /// used, and an existing file is kept: "a.pdf" becomes "a (1).pdf".
+    pub fn write_into(&self, dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+        let name = std::path::Path::new(&self.suggested_filename).file_name()
+            .map(std::path::PathBuf::from).unwrap_or_else(|| "download".into());
+        std::fs::create_dir_all(dir)?;
+        let stem = name.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let extension = name.extension().map(|extension| format!(".{}", extension.to_string_lossy())).unwrap_or_default();
+        for attempt in 0..1000 {
+            let path = if attempt == 0 { dir.join(&name) } else { dir.join(format!("{stem} ({attempt}){extension}")) };
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => { std::io::Write::write_all(&mut file, &self.bytes)?; return Ok(path); }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::ErrorKind::AlreadyExists.into())
+    }
+}
+
 #[cfg(feature = "render")]
 pub use obscura_render::ImageRequestProfile;
 
@@ -5814,6 +5836,21 @@ mod tests {
     use obscura_dom::parse_html;
 
     #[test]
+    fn download_names_stay_inside_the_directory_and_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!("obscura-dl-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let download = |name: &str, bytes: &[u8]| super::PendingDownload {
+            url: "blob:x".into(), suggested_filename: name.into(), bytes: bytes.to_vec(),
+        };
+        assert_eq!(download("../../evil.txt", b"a").write_into(&dir).unwrap(), dir.join("evil.txt"));
+        assert_eq!(download("..", b"b").write_into(&dir).unwrap(), dir.join("download"));
+        assert_eq!(download("evil.txt", b"c").write_into(&dir).unwrap(), dir.join("evil (1).txt"));
+        assert_eq!(std::fs::read(dir.join("evil.txt")).unwrap(), b"a");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn dropping_undelivered_frame_message_releases_transfer_token() {
         let registry = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
         registry.borrow_mut().insert(7, super::PortTransferRecord {
@@ -11238,9 +11275,13 @@ fn op_start_download(
     #[buffer] bytes: &[u8],
 ) {
     const MAX_PENDING_DOWNLOADS: usize = 32;
+    // Nothing drains the queue when no client asked for downloads, so bound it.
+    const MAX_PENDING_BYTES: usize = 256 << 20;
     let Some(shared) = state.try_borrow::<SharedState>().cloned() else { return };
     let Ok(mut state) = shared.try_borrow_mut() else { return };
     if state.pending_downloads.len() >= MAX_PENDING_DOWNLOADS { return; }
+    let queued: usize = state.pending_downloads.iter().map(|download| download.bytes.len()).sum();
+    if queued + bytes.len() > MAX_PENDING_BYTES { return; }
     state.pending_downloads.push(PendingDownload { url, suggested_filename, bytes: bytes.to_vec() });
 }
 

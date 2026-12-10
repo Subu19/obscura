@@ -1349,35 +1349,15 @@ pub(crate) fn navigation_error_message(message: String, blocked: bool) -> String
     message
 }
 
-/// A target that equals the current URL apart from a present fragment is a
-/// same-document navigation (HTML "navigate to a fragment"), as in Chrome: no
-/// fetch and no new document. The reply has no loaderId, so clients wait for
-/// Page.navigatedWithinDocument. Hash-routed apps navigate this way, and a
-/// full reload per route cost about a second each.
-pub(crate) fn is_fragment_navigation(page: &obscura_browser::Page, url: &str) -> bool {
-    if !page.has_js() || page.has_pending_navigation() { return false; }
-    let (Ok(mut target), Ok(mut current)) = (url::Url::parse(url), url::Url::parse(&page.url_string())) else {
-        return false;
-    };
-    if target.fragment().is_none() || !matches!(target.scheme(), "http" | "https") { return false; }
-    target.set_fragment(None);
-    current.set_fragment(None);
-    target == current
-}
-
+/// Same-document navigation for a fragment-only target. The reply has no
+/// loaderId, so clients wait for Page.navigatedWithinDocument.
 fn fragment_navigation(
     url: &str,
     ctx: &mut CdpContext,
     session_id: &Option<String>,
 ) -> Option<Result<Value, String>> {
     let page = ctx.get_session_page_mut(session_id)?;
-    if !is_fragment_navigation(page, url) { return None; }
-    let target = url::Url::parse(url).ok()?;
-    // The location setter applies the same rule and queues hashchange.
-    // Page::evaluate takes one expression; statements would return null unrun.
-    page.evaluate(&format!("(location.href = {}, true)", serde_json::to_string(target.as_str()).ok()?));
-    if page.has_pending_navigation() { return None; }
-    page.sync_virtual_url();
+    if !page.navigate_to_fragment(url) { return None; }
     let frame_id = page.frame_id.clone();
     let page_url = page.url_string();
     emit_same_document_navigation(ctx, session_id, &frame_id, &page_url);
