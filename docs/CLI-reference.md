@@ -165,6 +165,7 @@ Run obscura as an MCP server.
 ```
     --http                   HTTP transport instead of stdio
     --slim                   Advertise a compact tool list to MCP clients
+    --agent                  Report page changes in action replies; stable refs; browser_run
     --font-dir <DIR>         Load additional fonts before rendering (repeatable; render build)
     --host <HOST>            HTTP bind host (default 127.0.0.1)
     --port <PORT>            HTTP port (default 3000)
@@ -181,6 +182,10 @@ Default transport is stdio. See [Use the MCP server](Use-the-MCP-server.md).
 
 `--slim` changes tool discovery only. The default list and direct calls to
 other tools remain available; it is not an access-control setting.
+
+`--agent` makes action replies end with what changed on the page and adds
+`browser_run`. Without it, replies are unchanged. See
+[Use the MCP server](Use-the-MCP-server.md).
 
 Render-enabled builds add `browser_screenshot` and `browser_pdf` to the MCP
 tool list. Streaming screencasts are available through CDP rather than MCP.

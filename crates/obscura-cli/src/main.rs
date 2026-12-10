@@ -233,6 +233,11 @@ enum Command {
         #[arg(long)]
         slim: bool,
 
+        /// Agent replies: actions report what changed (new controls, console
+        /// errors, failed requests), stable refs, and a browser_run batch tool.
+        #[arg(long)]
+        agent: bool,
+
         /// Recursively load additional font files before the first render.
         #[arg(long = "font-dir", value_name = "DIR")]
         font_dirs: Vec<std::path::PathBuf>,
@@ -725,6 +730,7 @@ async fn run_cli() -> anyhow::Result<()> {
         }
         Some(Command::Mcp {
             slim,
+            agent,
             font_dirs,
             http,
             host,
@@ -742,6 +748,12 @@ async fn run_cli() -> anyhow::Result<()> {
                 // SAFETY: single threaded here, before the MCP server starts.
                 unsafe {
                     std::env::set_var("OBSCURA_STORAGE_DIR", dir);
+                }
+            }
+            if agent {
+                // SAFETY: single threaded here, before the MCP server starts.
+                unsafe {
+                    std::env::set_var("OBSCURA_MCP_AGENT", "1");
                 }
             }
             if http {
@@ -2954,6 +2966,8 @@ mod tests {
     fn parsed_mcp_accepts_slim_tool_list() {
         let args = Args::try_parse_from(["obscura", "mcp", "--slim"]).unwrap();
         assert!(matches!(args.command, Some(Command::Mcp { slim: true, .. })));
+        let args = Args::try_parse_from(["obscura", "mcp", "--agent"]).unwrap();
+        assert!(matches!(args.command, Some(Command::Mcp { agent: true, slim: false, .. })));
     }
 
     #[test]

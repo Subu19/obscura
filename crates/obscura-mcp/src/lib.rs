@@ -24,6 +24,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// Override via tool args.
 const DEFAULT_TEXT_LIMIT: usize = 4000;
 
+/// Elements that get a `ref` in snapshots.
+const INTERACTIVE_SELECTOR: &str = r#"a[href], button, input:not([type=hidden]), select, textarea, [role=button], [role=link], [role=checkbox], [role=tab], [role=menuitem], [role=option], [onclick], [tabindex]:not([tabindex="-1"])"#;
+
 #[derive(Deserialize)]
 struct RpcMessage {
     #[allow(dead_code)]
@@ -87,6 +90,22 @@ pub struct BrowserState {
     /// refilled on the next snapshot call.
     interactive_refs: HashMap<String, ElementRef>,
     ref_generation: u64,
+    /// `obscura mcp --agent` (OBSCURA_MCP_AGENT=1): stable refs, change
+    /// summaries on action replies, log cursors and browser_run.
+    agent_mode: bool,
+    /// Set while browser_run executes steps, so only the batch reports changes.
+    in_batch: bool,
+    /// Interactive lines the agent last saw; action replies report the diff.
+    last_view: Option<Vec<String>>,
+    last_location: Option<(String, String)>,
+    /// Console messages ever recorded, so cursors survive history trimming.
+    console_total: usize,
+    console_footer_seen: usize,
+    console_tool_seen: usize,
+    /// Request id of the last network entry reported; ids are unique per
+    /// page, so a cursor from a replaced document or another tab starts over.
+    network_footer_seen: Option<String>,
+    network_tool_seen: Option<String>,
 }
 
 impl BrowserState {
@@ -114,6 +133,15 @@ impl BrowserState {
             console_messages: Vec::new(),
             interactive_refs: HashMap::new(),
             ref_generation: 0,
+            agent_mode: std::env::var("OBSCURA_MCP_AGENT").is_ok_and(|value| value == "1"),
+            in_batch: false,
+            last_view: None,
+            last_location: None,
+            console_total: 0,
+            console_footer_seen: 0,
+            console_tool_seen: 0,
+            network_footer_seen: None,
+            network_tool_seen: None,
         }
     }
 
@@ -257,7 +285,7 @@ pub(crate) async fn dispatch(method: &str, id: Value, params: &Value, state: &mu
     match method {
         "initialize" => handle_initialize(id, params),
         "ping" => RpcResponse::ok(id, json!({})),
-        "tools/list" => handle_tools_list(id, state.slim_tools),
+        "tools/list" => handle_tools_list(id, state.slim_tools, state.agent_mode),
         "tools/call" => handle_tool_call(id, params, state).await,
         "resources/list" => RpcResponse::ok(id, json!({"resources": []})),
         "prompts/list" => RpcResponse::ok(id, json!({"prompts": []})),
@@ -357,7 +385,7 @@ fn handle_initialize(id: Value, params: &Value) -> RpcResponse {
     }))
 }
 
-fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
+fn handle_tools_list(id: Value, slim: bool, agent: bool) -> RpcResponse {
     #[allow(unused_mut)]
     let mut tools = json!([
             {
@@ -801,11 +829,36 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
         }));
     }
 
-    if slim {
+    if agent {
+        tools.push(json!({
+            "name": "browser_run",
+            "description": "Run several tool calls in order and stop at the first error. One reply: a line per step, then what changed on the page.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": "Steps like {\"tool\":\"browser_click\",\"arguments\":{\"ref\":\"e3\"}}",
+                        "items": {
+                            "type": "object",
+                            "properties": {"tool": {"type": "string"}, "arguments": {"type": "object"}},
+                            "required": ["tool"]
+                        }
+                    }
+                },
+                "required": ["steps"]
+            }
+        }));
+    }
+
+    // Agent mode lists the short set too: the list is paid for in tokens every
+    // session, and unlisted tools stay callable.
+    if slim || agent {
         tools.retain(|tool| matches!(tool["name"].as_str(),
             Some("browser_navigate" | "browser_snapshot" | "browser_click" | "browser_fill"
                 | "browser_evaluate" | "browser_wait_for" | "browser_markdown"
-                | "browser_screenshot" | "browser_close")));
+                | "browser_screenshot" | "browser_close" | "browser_run"))
+            || agent && matches!(tool["name"].as_str(), Some("browser_press_key" | "browser_select_option")));
     }
 
     RpcResponse::ok(id, json!({ "tools": tools }))
@@ -847,8 +900,11 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         "browser_evaluate" => tool_evaluate(args, state).await,
         "browser_wait_for" => tool_wait_for(args, state).await,
         "browser_wait_for_function" => tool_wait_for_function(args, state).await,
+        "browser_network_requests" if state.agent_mode => tool_network_since(args, state),
+        "browser_console_messages" if state.agent_mode => tool_console_since(args, state),
         "browser_network_requests" => tool_network_requests(state),
         "browser_console_messages" => tool_console_messages(state),
+        "browser_run" if state.agent_mode => tool_run(args, state).await,
         "browser_close" => tool_close(state),
         // Tier 1 agent-UX additions
         "browser_markdown" => tool_markdown(args, state),
@@ -879,6 +935,17 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         _ => Err(format!("Unknown tool: {name}")),
     };
 
+    let result = if state.agent_mode {
+        // The agent sent a ref; echo that, not the selector it resolves to.
+        let echo = |text: String| match args.get("ref").and_then(Value::as_str) {
+            Some(reference) => text.replace(&format!("'[data-obscura-ref=\"{reference}\"]'"), reference),
+            None => text,
+        };
+        // A failed batch still changed the page up to the failing step.
+        let report = !state.in_batch && AGENT_ACTION_TOOLS.contains(&name) && (result.is_ok() || name == "browser_run");
+        let footer = if report { agent_footer(state).await } else { String::new() };
+        result.map(|content| echo(content) + &footer).map_err(|error| echo(error) + &footer)
+    } else { result };
     match result {
         Ok(content) => RpcResponse::ok(id, json!({
             "content": [{ "type": "text", "text": content }]
@@ -1361,13 +1428,24 @@ fn tool_network_requests(state: &mut BrowserState) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
-fn tool_console_messages(state: &mut BrowserState) -> Result<String, String> {
+fn drain_console(state: &mut BrowserState) {
     let messages = state.page_mut().take_pending_console_messages();
+    state.console_total += messages.len();
     state.console_messages.extend(messages);
     if state.console_messages.len() > 1_024 {
         let overflow = state.console_messages.len() - 1_024;
         state.console_messages.drain(..overflow);
     }
+}
+
+/// History entries recorded after cursor `seen` (a console_total value).
+fn console_since(state: &BrowserState, seen: usize) -> &[String] {
+    let first = state.console_total - state.console_messages.len();
+    &state.console_messages[seen.saturating_sub(first).min(state.console_messages.len())..]
+}
+
+fn tool_console_messages(state: &mut BrowserState) -> Result<String, String> {
+    drain_console(state);
     if state.console_messages.is_empty() {
         Ok("No console messages.".to_string())
     } else {
@@ -1383,6 +1461,13 @@ fn tool_close(state: &mut BrowserState) -> Result<String, String> {
     state.tabs.clear();
     state.active_tab = None;
     state.console_messages.clear();
+    state.console_total = 0;
+    state.console_footer_seen = 0;
+    state.console_tool_seen = 0;
+    state.network_footer_seen = None;
+    state.network_tool_seen = None;
+    state.last_view = None;
+    state.last_location = None;
     state.interactive_refs.clear();
     Ok("All browser tabs closed.".to_string())
 }
@@ -1483,8 +1568,15 @@ fn interactive_lines(state: &BrowserState, context: &obscura_browser::accessibil
             .unwrap_or_else(|| extract_text(dom, id, Some(context)).trim().to_string());
         let label = preview(&label);
         let role = ax["role"]["value"].as_str().unwrap_or("generic");
-        let mut line = format!("ref={reference} {tag} {label:?} role={role}");
-        if let Some(kind) = node.get_attribute("type") { line.push_str(&format!(" type={:?}", preview(kind))); }
+        let kind = node.get_attribute("type");
+        let mut line = format!("ref={reference} {tag} {label:?}");
+        // Agent mode drops what the tag already says (button role=button type="button").
+        let implied_role = role == tag || kind == Some(role) || matches!((tag, role),
+            ("a", "link") | ("input", "textbox") | ("textarea", "textbox") | ("select", "combobox"));
+        if !(state.agent_mode && implied_role) { line.push_str(&format!(" role={role}")); }
+        if let Some(kind) = kind.filter(|kind| !(state.agent_mode && matches!(*kind, "button" | "text"))) {
+            line.push_str(&format!(" type={:?}", preview(kind)));
+        }
         if let Some(name) = node.get_attribute("name") { line.push_str(&format!(" name={:?}", preview(name))); }
         if let Some(value) = ax["value"]["value"].as_str() { line.push_str(&format!(" value={:?}", preview(value))); }
         if let Some(properties) = ax["properties"].as_array() {
@@ -1504,6 +1596,7 @@ fn interactive_lines(state: &BrowserState, context: &obscura_browser::accessibil
 /// validation. Called on every snapshot / interactive-elements call so the
 /// agent always sees fresh refs.
 fn rebuild_interactive_refs(state: &mut BrowserState) -> Result<(), String> {
+    if state.agent_mode { return rebuild_stable_refs(state); }
     state.interactive_refs.clear();
     state.ref_generation = state.ref_generation.checked_add(1)
         .ok_or("Element reference generation exhausted")?;
@@ -1512,8 +1605,7 @@ fn rebuild_interactive_refs(state: &mut BrowserState) -> Result<(), String> {
     if !page.has_js() { return Ok(()); }
     // Never reuse tokens: an old snapshot must not name a different action.
     let tag_js = format!(r#"(function(){{
-        var sel = 'a[href], button, input:not([type=hidden]), select, textarea, [role=button], [role=link], [role=checkbox], [role=tab], [role=menuitem], [role=option], [onclick], [tabindex]:not([tabindex="-1"])';
-        var els = document.querySelectorAll(sel);
+        var els = document.querySelectorAll({INTERACTIVE_SELECTOR:?});
         var refs = [];
         for (var i = 0; i < els.length; i++) {{
             var ref = '{prefix}' + (i + 1);
@@ -1526,7 +1618,12 @@ fn rebuild_interactive_refs(state: &mut BrowserState) -> Result<(), String> {
     let refs: Vec<String> = val.as_array()
         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_default();
-    // Map ref -> nid via a second pass so ref_to_selector can sanity-check.
+    register_refs(state, refs);
+    Ok(())
+}
+
+/// Map ref -> nid via a second pass so ref_to_selector can sanity-check.
+fn register_refs(state: &mut BrowserState, refs: Vec<String>) {
     for r in refs {
         let selector = format!("[data-obscura-ref=\"{r}\"]");
         let page = state.page_mut();
@@ -1538,7 +1635,207 @@ fn rebuild_interactive_refs(state: &mut BrowserState) -> Result<(), String> {
             state.interactive_refs.insert(r, node);
         }
     }
+}
+
+/// Agent mode: an element keeps its ref for as long as it stays in the
+/// document, so refs from an earlier reply stay usable and replies can report
+/// only what changed. Identity lives in a realm WeakMap, so a cloned node
+/// (which copies the attribute) gets its own ref. Tokens are never reused.
+fn rebuild_stable_refs(state: &mut BrowserState) -> Result<(), String> {
+    let next = state.ref_generation;
+    let page = state.page_mut();
+    if !page.has_js() { state.interactive_refs.clear(); return Ok(()); }
+    let tag_js = format!(r#"(function(){{
+        var map = globalThis.__obscura_refMap;
+        if (!map) {{
+            map = new WeakMap();
+            Object.defineProperty(globalThis, '__obscura_refMap', {{value: map, configurable: true}});
+        }}
+        var next = {next};
+        var els = document.querySelectorAll({INTERACTIVE_SELECTOR:?});
+        var refs = [];
+        for (var i = 0; i < els.length; i++) {{
+            var ref = map.get(els[i]);
+            if (!ref) {{ ref = 'e' + (++next); map.set(els[i], ref); }}
+            if (els[i].getAttribute('data-obscura-ref') !== ref) els[i].setAttribute('data-obscura-ref', ref);
+            refs.push(ref);
+        }}
+        return [refs, next];
+    }})()"#);
+    let val = evaluate_tool_script(page, &tag_js)?;
+    let refs: Vec<String> = val[0].as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    state.ref_generation = val[1].as_u64().unwrap_or(next).max(next);
+    state.interactive_refs.clear();
+    register_refs(state, refs);
     Ok(())
+}
+
+/// Tools that change the page; in agent mode their replies end with what changed.
+const AGENT_ACTION_TOOLS: &[&str] = &[
+    "browser_navigate", "browser_click", "browser_fill", "browser_type", "browser_press_key",
+    "browser_select_option", "browser_back", "browser_forward", "browser_reload",
+    "browser_fill_form", "browser_run", "browser_tab_new", "browser_tab_switch",
+    "browser_wait_for", "browser_wait_for_text", "browser_wait_for_function",
+];
+/// Longest wait for the page to react to an action before diffing it.
+const AGENT_SETTLE_MS: u64 = 300;
+/// The page counts as settled once no task has run for this long, so a
+/// polling timer or a far-off timeout does not cost the full wait.
+const AGENT_QUIET_MS: u64 = 80;
+const AGENT_DELTA_LINES: usize = 40;
+const AGENT_LOG_LINES: usize = 5;
+
+/// Let the page react (framework renders, microtasks, short timers), then
+/// report what changed since the agent's last view: page identity, added or
+/// changed controls with refs, removed refs, new console errors and failed
+/// requests.
+async fn agent_footer(state: &mut BrowserState) -> String {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(AGENT_SETTLE_MS);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() { break; }
+        let quiet = remaining.min(std::time::Duration::from_millis(AGENT_QUIET_MS));
+        let turn = tokio::time::timeout(quiet, state.page_mut().run_autonomous_event_loop_turn()).await;
+        let idle = matches!(turn, Ok(Ok(true)));
+        let finished = state.finish_active_page_turn(idle).await;
+        if !matches!(turn, Ok(Ok(_))) || !matches!(finished, Ok(false)) { break; }
+    }
+    let mut out = String::new();
+    let (url, title) = { let page = state.page_mut(); (page.url_string(), page.title.clone()) };
+    if state.last_location.as_ref() != Some(&(url.clone(), title.clone())) {
+        out.push_str(&format!("\nPage: {} {:?}", truncate(&url, 256), truncate(&title, 256)));
+        state.last_location = Some((url, title));
+    }
+    // An empty table means a new document (or first look): list, don't diff.
+    let fresh = state.interactive_refs.is_empty();
+    if rebuild_interactive_refs(state).is_ok() {
+        if let Some(context) = accessibility_context(state.page_mut()) {
+            let lines = interactive_lines(state, &context, usize::MAX);
+            let previous = if fresh { None } else { state.last_view.take() };
+            out.push_str(&view_delta(previous.as_deref(), &lines));
+            state.last_view = Some(lines);
+        }
+    }
+    drain_console(state);
+    let errors: Vec<&String> = console_since(state, state.console_footer_seen).iter()
+        .filter(|message| message.starts_with("[error]")).collect();
+    out.push_str(&log_block("Console errors", &errors));
+    state.console_footer_seen = state.console_total;
+    let seen = state.network_footer_seen.take();
+    let page = state.page_mut();
+    page.sync_js_network_events();
+    let failed: Vec<String> = network_since(&page.network_events, seen.as_deref()).iter()
+        .filter(|event| event.status >= 400 || event.error_text.is_some())
+        .map(|event| format!("[{}] {} {}{}", event.status, event.method, truncate(&event.url, 200),
+            event.error_text.as_deref().map(|error| format!(" {error}")).unwrap_or_default()))
+        .collect();
+    state.network_footer_seen = state.page_mut().network_events.last().map(|event| event.request_id.clone());
+    out.push_str(&log_block("Failed requests", &failed.iter().collect::<Vec<_>>()));
+    out
+}
+
+/// Entries after the one `cursor` names. Navigation empties the list, so a
+/// cursor that is no longer in it means every entry is new.
+fn network_since<'a>(events: &'a [obscura_browser::NetworkEvent], cursor: Option<&str>) -> &'a [obscura_browser::NetworkEvent] {
+    let start = cursor.and_then(|id| events.iter().rposition(|event| event.request_id == id)).map_or(0, |index| index + 1);
+    &events[start..]
+}
+
+fn line_ref(line: &str) -> &str { line.split(' ').next().unwrap_or(line) }
+
+/// Added or changed controls ("+ line") and removed refs, against the last view.
+fn view_delta(previous: Option<&[String]>, now: &[String]) -> String {
+    let before: std::collections::HashSet<&str> = previous.unwrap_or_default().iter().map(String::as_str).collect();
+    let now_refs: std::collections::HashSet<&str> = now.iter().map(|line| line_ref(line)).collect();
+    let added: Vec<&String> = now.iter().filter(|line| !before.contains(line.as_str())).collect();
+    let removed: Vec<&str> = previous.unwrap_or_default().iter()
+        .map(|line| line_ref(line)).filter(|reference| !now_refs.contains(reference)).collect();
+    if previous.is_some() && added.is_empty() && removed.is_empty() {
+        return "\nControls: no change".to_string();
+    }
+    let mut out = String::from(if previous.is_some() { "\nControls changed:" } else { "\nControls:" });
+    for line in added.iter().take(AGENT_DELTA_LINES) { out.push_str("\n+ "); out.push_str(line); }
+    if added.len() > AGENT_DELTA_LINES {
+        out.push_str(&format!("\n...{} more (browser_snapshot)", added.len() - AGENT_DELTA_LINES));
+    }
+    // A route change removes most of the page; a count is enough then.
+    if removed.len() > 10 {
+        out.push_str(&format!("\n- gone: {} controls (their refs are stale)", removed.len()));
+    } else if !removed.is_empty() {
+        out.push_str(&format!("\n- gone: {}", removed.join(" ")));
+    }
+    out
+}
+
+fn log_block(label: &str, lines: &[&String]) -> String {
+    if lines.is_empty() { return String::new(); }
+    let mut out = format!("\n{label} ({}):", lines.len());
+    for line in lines.iter().rev().take(AGENT_LOG_LINES).rev() { out.push_str("\n  "); out.push_str(&truncate(line, 300)); }
+    out
+}
+
+/// Agent mode: entries since the previous call (`all: true` for the full history).
+fn tool_console_since(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    drain_console(state);
+    let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let errors_only = args.get("errors_only").and_then(Value::as_bool).unwrap_or(false);
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+    let seen = if all { 0 } else { state.console_tool_seen };
+    let lines: Vec<&String> = console_since(state, seen).iter()
+        .filter(|message| !errors_only || message.starts_with("[error]")).collect();
+    let skipped = lines.len().saturating_sub(limit);
+    let mut out = lines[skipped..].iter().map(|line| line.as_str()).collect::<Vec<_>>().join("\n");
+    state.console_tool_seen = state.console_total;
+    if out.is_empty() { return Ok("No new console messages.".to_string()); }
+    if skipped > 0 { out = format!("...({skipped} earlier omitted)\n{out}"); }
+    Ok(out)
+}
+
+/// Agent mode: requests since the previous call (`all: true`, `failed_only`, `limit`).
+fn tool_network_since(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let failed_only = args.get("failed_only").and_then(Value::as_bool).unwrap_or(false);
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+    let seen = state.network_tool_seen.take().filter(|_| !all);
+    let page = state.page_mut();
+    page.sync_js_network_events();
+    let lines: Vec<String> = network_since(&page.network_events, seen.as_deref()).iter()
+        .filter(|event| !failed_only || event.status >= 400 || event.error_text.is_some())
+        .map(|event| format!("[{}] {} {} ({}B)", event.status, event.method, event.url, event.body_size))
+        .collect();
+    state.network_tool_seen = page.network_events.last().map(|event| event.request_id.clone());
+    if lines.is_empty() { return Ok("No new network requests.".to_string()); }
+    let skipped = lines.len().saturating_sub(limit);
+    let body = lines[skipped..].join("\n");
+    Ok(if skipped > 0 { format!("...({skipped} earlier omitted)\n{body}") } else { body })
+}
+
+/// browser_run: steps share one reply and one change report.
+async fn tool_run(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    let steps = args.get("steps").and_then(Value::as_array).ok_or("Missing steps array")?;
+    if steps.is_empty() || steps.len() > 50 { return Err("steps must hold 1 to 50 tool calls".to_string()); }
+    let mut out = Vec::new();
+    state.in_batch = true;
+    for (index, step) in steps.iter().enumerate() {
+        let name = step.get("tool").and_then(Value::as_str).unwrap_or("");
+        if name.is_empty() || name == "browser_run" {
+            out.push(format!("{}. invalid step: tool must name a browser tool other than browser_run", index + 1));
+            break;
+        }
+        let params = json!({"name": name, "arguments": step.get("arguments").cloned().unwrap_or(Value::Null)});
+        let reply = Box::pin(handle_tool_call(Value::Null, &params, state)).await;
+        let result = reply.result.unwrap_or_default();
+        let text = result["content"][0]["text"].as_str().unwrap_or("(non-text result omitted)");
+        out.push(format!("{}. {name}: {text}", index + 1));
+        if result["isError"] == true { out.push(format!("Stopped at step {}.", index + 1)); break; }
+    }
+    state.in_batch = false;
+    if out.last().is_some_and(|line| line.starts_with("Stopped at step") || line.contains(". invalid step:")) {
+        return Err(out.join("\n"));
+    }
+    Ok(out.join("\n"))
 }
 
 async fn tool_back(state: &mut BrowserState) -> Result<String, String> {
@@ -3013,7 +3310,7 @@ mod tests {
     }
 
     fn listed_tools() -> Vec<Value> {
-        handle_tools_list(json!(1), false).result.expect("tools/list result")
+        handle_tools_list(json!(1), false, false).result.expect("tools/list result")
             .get("tools").and_then(Value::as_array).cloned().expect("tools array")
     }
 
@@ -3461,6 +3758,145 @@ mod tests {
             }
         });
         (base, rx)
+    }
+
+    async fn call(state: &mut BrowserState, name: &str, arguments: Value) -> (String, bool) {
+        let reply = dispatch("tools/call", json!(1), &json!({"name": name, "arguments": arguments}), state).await;
+        let result = reply.result.expect("tools/call result");
+        (result["content"][0]["text"].as_str().unwrap_or("").to_string(), result["isError"] == true)
+    }
+
+    const AGENT_PAGE: &str = "data:text/html,<button id=add onclick=\"var b=document.createElement('button');b.textContent='Added';document.body.appendChild(b);console.error('boom')\">Add</button><input id=name>";
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_mode_action_replies_report_changes_and_errors() {
+        let mut state = BrowserState::new(None, None, false);
+        state.agent_mode = true;
+        let (navigated, _) = call(&mut state, "browser_navigate", json!({"url": AGENT_PAGE})).await;
+        assert!(navigated.contains("\nControls:\n+ ref=e1 button \"Add\""), "{navigated}");
+        let (clicked, failed) = call(&mut state, "browser_click", json!({"ref": "e1"})).await;
+        assert!(!failed, "{clicked}");
+        assert!(clicked.starts_with("Clicked e1\n"), "{clicked}");
+        assert!(clicked.contains("Controls changed:\n+ ref=e3 button \"Added\""), "{clicked}");
+        assert!(clicked.contains("Console errors (1):\n  [error] boom"), "{clicked}");
+        // Refs survive: e1 still names the same button after the page changed.
+        let (again, _) = call(&mut state, "browser_click", json!({"ref": "e1"})).await;
+        assert!(again.contains("+ ref=e4 button \"Added\""), "{again}");
+        assert!(!again.contains("ref=e3"), "unchanged controls are not repeated: {again}");
+        let (console, _) = call(&mut state, "browser_console_messages", json!({})).await;
+        assert_eq!(console, "[error] boom\n[error] boom");
+        let (console, _) = call(&mut state, "browser_console_messages", json!({})).await;
+        assert_eq!(console, "No new console messages.");
+        tool_close(&mut state).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_mode_run_batches_steps_into_one_reply() {
+        let mut state = BrowserState::new(None, None, false);
+        state.agent_mode = true;
+        let (reply, failed) = call(&mut state, "browser_run", json!({"steps": [
+            {"tool": "browser_navigate", "arguments": {"url": AGENT_PAGE}},
+            {"tool": "browser_fill", "arguments": {"selector": "#name", "value": "Ada"}},
+            {"tool": "browser_click", "arguments": {"selector": "#add"}},
+            {"tool": "browser_click", "arguments": {"selector": "#missing"}},
+            {"tool": "browser_click", "arguments": {"selector": "#add"}},
+        ]})).await;
+        assert!(failed, "a stopped batch is an error: {reply}");
+        assert!(reply.contains("1. browser_navigate: Navigated to"), "{reply}");
+        assert!(reply.contains("2. browser_fill: Filled '#name' with value\n3. browser_click: Clicked '#add'\n4. browser_click: Error: Element not found: #missing\nStopped at step 4."), "{reply}");
+        assert_eq!(reply.matches("Controls").count(), 1, "one change report per batch: {reply}");
+        assert!(reply.contains("value=\"Ada\""), "{reply}");
+        assert_eq!(evaluate_tool_script(state.page_mut(), "document.querySelectorAll('button').length").unwrap().as_f64(), Some(2.0));
+        tool_close(&mut state).unwrap();
+    }
+
+    /// Serves /a and /b (each loading scripts) and 404s any path with "missing".
+    async fn agent_site() -> String {
+        use tokio::io::AsyncReadExt;
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                    let path = request.split(' ').nth(1).unwrap_or("/");
+                    let (status, kind, body) = if path.contains("missing") { ("404 Not Found", "text/plain", "") }
+                        else if path == "/a" { ("200 OK", "text/html", "<script src=/1.js></script><script src=/2.js></script><script src=/3.js></script><button>A</button>") }
+                        else if path == "/b" { ("200 OK", "text/html", "<script src=/missing.js></script><script src=/1.js></script><script src=/2.js></script><script src=/3.js></script><button>B</button>") }
+                        else { ("200 OK", "text/javascript", "") };
+                    let _ = socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_mode_reports_failed_requests_of_each_new_page() {
+        let base = agent_site().await;
+        let mut state = BrowserState::new(None, None, false);
+        state.agent_mode = true;
+        let (first, _) = call(&mut state, "browser_navigate", json!({"url": format!("{base}/a")})).await;
+        assert!(!first.contains("Failed requests"), "{first}");
+        let (second, _) = call(&mut state, "browser_navigate", json!({"url": format!("{base}/b")})).await;
+        assert!(second.contains("Failed requests (1):") && second.contains("/missing.js"), "{second}");
+        let (network, _) = call(&mut state, "browser_network_requests", json!({"failed_only": true})).await;
+        assert!(network.contains("/missing.js"), "{network}");
+        tool_close(&mut state).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_mode_reports_uncaught_errors_and_does_not_wait_on_timers() {
+        let mut state = BrowserState::new(None, None, false);
+        state.agent_mode = true;
+        call(&mut state, "browser_navigate", json!({"url": "data:text/html,<button id=late onclick=\"setTimeout(function(){document.body.appendChild(document.createElement('button')).textContent='Later';throw new Error('late failure')},20)\">Go</button><script>setInterval(function(){},1000)</script>"})).await;
+        let started = std::time::Instant::now();
+        let (clicked, _) = call(&mut state, "browser_click", json!({"ref": "e1"})).await;
+        let elapsed = started.elapsed();
+        assert!(clicked.starts_with("Clicked e1\n"), "{clicked}");
+        assert!(clicked.contains("+ ref=e2 button \"Later\""), "a short timer's render is still seen: {clicked}");
+        assert!(clicked.contains("late failure"), "{clicked}");
+        assert!(elapsed < std::time::Duration::from_millis(250), "a 1 s interval must not cost the full settle: {elapsed:?}");
+        tool_close(&mut state).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_mode_lists_the_short_tool_set_and_lean_lines() {
+        let names: Vec<String> = handle_tools_list(json!(1), false, true).result.unwrap()["tools"]
+            .as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect();
+        assert!(names.len() <= 12 && names.iter().any(|name| name == "browser_press_key"), "{names:?}");
+        let page = "data:text/html,<button type=button>Go</button><a href=/x>Link</a><input type=checkbox><div role=tab tabindex=0>Tab</div>";
+        let mut state = BrowserState::new(None, None, false);
+        let (plain, _) = {
+            call(&mut state, "browser_navigate", json!({"url": page})).await;
+            call(&mut state, "browser_interactive_elements", json!({})).await
+        };
+        assert!(plain.contains("button \"Go\" role=button type=\"button\""), "plain replies keep their format: {plain}");
+        state.agent_mode = true;
+        let (lean, _) = call(&mut state, "browser_navigate", json!({"url": page})).await;
+        assert!(lean.contains("button \"Go\"\n") && lean.contains("a \"Link\"\n"), "{lean}");
+        assert!(lean.contains("type=\"checkbox\"") && !lean.contains("role=checkbox"), "{lean}");
+        assert!(lean.contains("div \"Tab\" role=tab"), "{lean}");
+        tool_close(&mut state).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_mode_is_opt_in() {
+        let mut state = BrowserState::new(None, None, false);
+        let (clicked, _) = {
+            call(&mut state, "browser_navigate", json!({"url": AGENT_PAGE})).await;
+            call(&mut state, "browser_click", json!({"selector": "#add"})).await
+        };
+        assert_eq!(clicked, "Clicked '#add'");
+        let names = |agent| handle_tools_list(json!(1), false, agent).result.unwrap()["tools"]
+            .as_array().unwrap().iter().any(|tool| tool["name"] == "browser_run");
+        assert!(!names(false) && names(true));
+        let (run, failed) = call(&mut state, "browser_run", json!({"steps": []})).await;
+        assert!(failed && run.contains("Unknown tool"), "{run}");
+        tool_close(&mut state).unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
