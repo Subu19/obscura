@@ -1036,6 +1036,14 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
     }
     let wait_until = args.get("waitUntil").and_then(Value::as_str).unwrap_or("load");
 
+    // A hash route on the current page stays in the document: no reload, and
+    // refs from earlier replies stay valid.
+    if state.page_mut().navigate_to_fragment(url) {
+        let page = state.page_mut();
+        page.settle(50).await;
+        return Ok(format!("Navigated to {} — \"{}\"", page.url_string(), page.title));
+    }
+
     let condition = obscura_browser::lifecycle::WaitUntil::from_str(wait_until);
     // A timed-out load can already have replaced the document's arena.
     state.interactive_refs.clear();
@@ -2482,6 +2490,37 @@ mod tests {
         let header = state.context.cookie_jar.get_cookie_header_same_site(&url::Url::parse("https://httpbin.org/cookies").unwrap());
         assert!(header.contains("direct=one") && header.contains("restored=two"), "{header}");
         assert!(state.context.cookie_jar.get_cookie_header_same_site(&url::Url::parse("https://unrelated.httpbin.org/").unwrap()).is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigate_to_a_hash_route_keeps_the_document() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/app", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let served = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                served.fetch_add(1, Ordering::SeqCst);
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let body = "<title>app</title><body>";
+                let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let mut state = BrowserState::new(None, None, false);
+        tool_navigate(&json!({"url": format!("{base}#/a")}), &mut state).await.unwrap();
+        let loads = requests.load(Ordering::SeqCst);
+        evaluate_tool_script(state.page_mut(), "(function(){ globalThis.marker = 42; globalThis.routes = []; addEventListener('hashchange', function(){ routes.push(location.hash); }); return true; })()").unwrap();
+        let reply = tool_navigate(&json!({"url": format!("{base}#/b")}), &mut state).await.unwrap();
+        assert!(reply.starts_with(&format!("Navigated to {base}#/b")), "{reply}");
+        assert_eq!(requests.load(Ordering::SeqCst), loads, "a hash route must not fetch the document again");
+        assert_eq!(evaluate_tool_script(state.page_mut(), "[marker, routes]").unwrap(), json!([42, ["#/b"]]));
+        tool_navigate(&json!({"url": format!("{base}?x=1#/b")}), &mut state).await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), loads + 1, "another URL still loads");
+        tool_close(&mut state).unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -2146,7 +2146,7 @@ async fn process_with_interception(
     // the regular handler serves it without the interception pump.
     if req.method == "Page.navigate" && send_command_response
         && req.params.get("url").and_then(|v| v.as_str()).is_some_and(|url| ctx.get_page(&page_id)
-            .is_some_and(|page| crate::domains::page::is_fragment_navigation(page, url)))
+            .is_some_and(|page| page.is_fragment_navigation(url)))
     {
         process_cdp_message(text, ctx, reply_tx).await;
         return;

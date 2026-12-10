@@ -39,6 +39,35 @@ impl Page {
     /// Adopt a URL the page routed to itself, without fetching anything.
     ///
     /// Returns whether the URL changed.
+    /// A target that equals the current URL apart from a present fragment is a
+    /// same-document navigation (HTML "navigate to a fragment"), as in Chrome:
+    /// no fetch and no new document. Hash-routed apps navigate this way, and a
+    /// full reload per route cost about a second each.
+    pub fn is_fragment_navigation(&self, url: &str) -> bool {
+        if !self.has_js() || self.has_pending_navigation() { return false; }
+        let (Ok(mut target), Ok(mut current)) = (url::Url::parse(url), url::Url::parse(&self.url_string())) else {
+            return false;
+        };
+        if target.fragment().is_none() || !matches!(target.scheme(), "http" | "https") { return false; }
+        target.set_fragment(None);
+        current.set_fragment(None);
+        target == current
+    }
+
+    /// Serve a fragment-only navigation inside the document. Returns false,
+    /// leaving the caller to load the URL, when it is not one or the page did
+    /// not end up at the target.
+    pub fn navigate_to_fragment(&mut self, url: &str) -> bool {
+        if !self.is_fragment_navigation(url) { return false; }
+        let Ok(target) = url::Url::parse(url) else { return false };
+        // The location setter applies the same rule and fires popstate/hashchange.
+        // Page::evaluate takes one expression; statements would return null unrun.
+        self.evaluate(&format!("(location.href = {}, true)", serde_json::Value::from(target.as_str())));
+        if self.has_pending_navigation() { return false; }
+        self.sync_virtual_url();
+        url::Url::parse(&self.url_string()).is_ok_and(|current| current == target)
+    }
+
     pub fn sync_virtual_url(&mut self) -> bool {
         let Some(js) = self.js.as_mut() else {
             return false;
