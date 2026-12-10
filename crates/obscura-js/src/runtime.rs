@@ -12227,6 +12227,28 @@ mod tests {
     }
 
     #[test]
+    fn select_and_textarea_expose_own_value_descriptors() {
+        let mut rt = setup_runtime(
+            r#"<html><body><select id="s"><option value="a">A</option><option value="b">B</option></select>
+                <textarea id="t">initial</textarea></body></html>"#,
+        );
+        let result = rt.evaluate(r#"
+            const select = document.getElementById('s');
+            const textarea = document.getElementById('t');
+            const sv = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+            const si = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'selectedIndex');
+            const tv = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+            sv.set.call(select, 'b');
+            tv.set.call(textarea, 'edited');
+            return [typeof sv.get, typeof sv.set, typeof tv.set, sv.get.call(select),
+                si.get.call(select), tv.get.call(textarea), textarea.value];
+        "#).unwrap();
+        assert_eq!(result, serde_json::json!([
+            "function", "function", "function", "b", 1, "edited", "edited"
+        ]));
+    }
+
+    #[test]
     fn readonly_controls_reflect_boolean_attributes_without_polluting_other_elements() {
         let mut rt = setup_runtime("<html><body></body></html>");
         let result = rt.evaluate(r#"

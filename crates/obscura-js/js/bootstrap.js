@@ -15516,6 +15516,14 @@ Object.defineProperty(_optionIndexGetter, 'name', {value: 'get index', configura
 Object.defineProperty(HTMLOptionElement.prototype, 'index', {
   get: _optionIndexGetter, configurable: true, enumerable: true,
 });
+// Framework value trackers (React, Radix bubble inputs) read own prototype
+// descriptors, as for HTMLInputElement above.
+Object.defineProperties(HTMLSelectElement.prototype, {
+  value: Object.getOwnPropertyDescriptor(Element.prototype, 'value'),
+  selectedIndex: Object.getOwnPropertyDescriptor(Element.prototype, 'selectedIndex'),
+});
+Object.defineProperty(HTMLTextAreaElement.prototype, 'value',
+  Object.getOwnPropertyDescriptor(Element.prototype, 'value'));
 for (const name of ['length', 'item', 'namedItem', 'remove']) {
   const descriptor = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, name);
   for (const method of [descriptor.get, descriptor.set, descriptor.value]) {
