@@ -2490,7 +2490,7 @@ mod tests {
         handle("navigate", &json!({"url": format!("{base}#/home")}), &mut ctx, &session).await.unwrap();
         let loads = requests.load(Ordering::SeqCst);
         ctx.get_session_page_mut(&session).unwrap().evaluate(
-            "(function(){ globalThis.marker = 42; globalThis.changes = 0; addEventListener('hashchange', () => globalThis.changes++); return true; })()");
+            "(function(){ globalThis.marker = 42; globalThis.changes = []; for (const type of ['popstate', 'hashchange']) addEventListener(type, () => globalThis.changes.push(type)); return true; })()");
         ctx.pending_events.clear();
         let reply = handle("navigate", &json!({"url": format!("{base}#/todo")}), &mut ctx, &session).await.unwrap();
         assert!(reply.get("loaderId").is_none(), "same-document navigations have no loader: {reply}");
@@ -2499,7 +2499,7 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), loads, "no refetch");
         let page = ctx.get_session_page_mut(&session).unwrap();
         page.settle(200).await;
-        assert_eq!(page.evaluate("[globalThis.marker, location.hash, globalThis.changes]"), json!([42, "#/todo", 1]));
+        assert_eq!(page.evaluate("[globalThis.marker, location.hash, globalThis.changes]"), json!([42, "#/todo", ["popstate", "hashchange"]]));
         // Reload and a different path still load a new document.
         handle("reload", &json!({}), &mut ctx, &session).await.unwrap();
         assert_eq!(requests.load(Ordering::SeqCst), loads + 1);
